@@ -312,8 +312,8 @@ export default function App() {
           const utterance = new SpeechSynthesisUtterance(chunks[index]);
           utterance.lang = "pt-BR";
           if (ptVoice) utterance.voice = ptVoice;
-          utterance.rate = 1.0;
-          utterance.pitch = 1.05;
+          utterance.rate = 1.02;
+          utterance.pitch = 1.32;
           utterance.volume = audioVolumeRef.current;
 
           utterance.onend = () => {
@@ -426,7 +426,7 @@ export default function App() {
           setLoadingAudioMessageId(messageId);
           const controller = new AbortController();
           ttsAbortRef.current = controller;
-          timeoutId = setTimeout(() => controller.abort(), 7000);
+          timeoutId = setTimeout(() => controller.abort(), 12000);
 
           const res = await fetch("/api/voice/tts", {
             method: "POST",

@@ -2120,7 +2120,7 @@ app.post("/api/voice/transcribe", async (req: Request, res: Response) => {
   }
 });
 
-// --- API VOZ: SAÍDA DE ÁUDIO (TEXT-TO-SPEECH DO CANDINHO) ---
+// --- API VOZ: SAÍDA DE ÁUDIO (VOZ INFANTIL MASCULINA DO CANDINHO) ---
 app.post("/api/voice/tts", async (req: Request, res: Response) => {
   try {
     const { text } = req.body || {};
@@ -2139,40 +2139,77 @@ app.post("/api/voice/tts", async (req: Request, res: Response) => {
       cleanText = lastPeriod > 800 ? slice.slice(0, lastPeriod + 1) : slice;
     }
 
-    const response = await ttsAi.models.generateContent({
-      model: "gemini-3.8-flash-lite-tts",
-      contents: [
-        {
-          role: "user",
-          parts: [
-            {
-              text: cleanText,
-              speechMetadata: {
-                style: "Alegre, acolhedor, expressivo e amigável em português brasileiro, como um jovem amigo artista conversando com uma criança",
-              },
-            },
-          ],
+    const boyVoiceStyle =
+      "Voz infantil masculina autêntica de um menino brasileiro de 9 anos de idade, timbre juvenil e agudo de criança do sexo masculino, alegre, curioso, expressivo, simpático e acolhedor, falando português do Brasil de forma natural";
+
+    const attempts = [
+      {
+        model: "gemini-3.8-flash-tts",
+        config: {
+          responseModalities: ["AUDIO"],
         },
-      ],
-      config: {
-        responseModalities: ["AUDIO"],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: "Puck" },
+      },
+      {
+        model: "gemini-3.8-flash-tts",
+        config: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: "Puck" },
+            },
           },
         },
       },
-    });
+      {
+        model: "gemini-3.8-flash-lite-tts",
+        config: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: "Puck" },
+            },
+          },
+        },
+      },
+    ];
 
-    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    if (!base64Audio) {
-      return res.status(502).json({ error: "Áudio vazio retornado pelo modelo." });
+    let lastError: unknown = null;
+    for (const attempt of attempts) {
+      try {
+        const response = await ttsAi.models.generateContent({
+          model: attempt.model,
+          contents: [
+            {
+              role: "user",
+              parts: [
+                {
+                  text: cleanText,
+                  speechMetadata: {
+                    speaker: "Candinho",
+                    style: boyVoiceStyle,
+                  },
+                },
+              ],
+            },
+          ],
+          config: attempt.config,
+        });
+
+        const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+        if (base64Audio) {
+          return res.status(200).json({
+            audioBase64: base64Audio,
+            mimeType: "audio/wav",
+          });
+        }
+      } catch (err) {
+        lastError = err;
+        console.warn(`TTS fallback (${attempt.model}):`, err instanceof Error ? err.message : err);
+      }
     }
 
-    return res.status(200).json({
-      audioBase64: base64Audio,
-      mimeType: "audio/wav",
-    });
+    console.error("Erro em /api/voice/tts após tentativas:", lastError);
+    return res.status(502).json({ error: "Não foi possível gerar a voz do Candinho agora." });
   } catch (error) {
     console.error("Erro em /api/voice/tts:", error);
     return res.status(500).json({

@@ -94,11 +94,17 @@ export function escolherVozPortugues(voices: SpeechSynthesisVoice[]): SpeechSynt
 
   const ptBrVoices = voices.filter((v) => v.lang.toLowerCase().replace("_", "-") === "pt-br");
   if (ptBrVoices.length > 0) {
-    // Prioriza vozes mais naturais (Google, Microsoft Neural/Natural, Luciana, Daniel, Francisca, Antonio)
-    const preferred = ptBrVoices.find((v) =>
-      /google|natural|neural|luciana|francisca|antonio|daniel|thalita/i.test(v.name)
+    const malePreferred = ptBrVoices.find((v) =>
+      /daniel|antonio|antônio|ricardo|felipe|rafael|tiago|thiago|lucas|joao|joão|male|masculin/i.test(v.name)
     );
-    return preferred || ptBrVoices[0];
+    if (malePreferred) return malePreferred;
+
+    const nonFemaleNatural = ptBrVoices.find(
+      (v) =>
+        /google|natural|neural/i.test(v.name) &&
+        !/luciana|francisca|maria|thalita|vitoria|vitória|fernanda|heloisa|leticia|female/i.test(v.name)
+    );
+    return nonFemaleNatural || ptBrVoices[0];
   }
 
   const anyPt = voices.filter((v) => v.lang.toLowerCase().startsWith("pt"));
