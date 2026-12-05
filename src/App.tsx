@@ -426,7 +426,7 @@ export default function App() {
           setLoadingAudioMessageId(messageId);
           const controller = new AbortController();
           ttsAbortRef.current = controller;
-          timeoutId = setTimeout(() => controller.abort(), 12000);
+          timeoutId = setTimeout(() => controller.abort(), 15000);
 
           const res = await fetch("/api/voice/tts", {
             method: "POST",

@@ -5,6 +5,7 @@ import { GoogleGenAI } from "@google/genai";
 import { bibliotecaCultural } from "./src/data/bibliotecaCultural.js";
 import { resolverMensagemLocalmente, sugerirTemasAlternativos, extrairNome, normalizarTexto } from "./src/utils/conversationalEngine.js";
 import { BANCO_ESTADOS_BRASIL } from "./src/data/estadosBrasilCultural.js";
+import { transformarWavParaVozMenino } from "./src/utils/boyVoiceProcessor.js";
 
 const app = express();
 const PORT = 3000;
@@ -2140,17 +2141,25 @@ app.post("/api/voice/tts", async (req: Request, res: Response) => {
     }
 
     const boyVoiceStyle =
-      "Voz infantil masculina autêntica de um menino brasileiro de 9 anos de idade, timbre juvenil e agudo de criança do sexo masculino, alegre, curioso, expressivo, simpático e acolhedor, falando português do Brasil de forma natural";
+      "Voz alegre, animada e curiosa de menino brasileiro de 9 anos conversando com entusiasmo em português do Brasil";
 
-    const attempts = [
+    const attempts: Array<{
+      name: string;
+      model: string;
+      parts: Array<Record<string, unknown>>;
+      config: Record<string, unknown>;
+    }> = [
       {
+        name: "flash-tts-puck-boy",
         model: "gemini-3.8-flash-tts",
-        config: {
-          responseModalities: ["AUDIO"],
-        },
-      },
-      {
-        model: "gemini-3.8-flash-tts",
+        parts: [
+          {
+            text: cleanText,
+            speechMetadata: {
+              style: boyVoiceStyle,
+            },
+          },
+        ],
         config: {
           responseModalities: ["AUDIO"],
           speechConfig: {
@@ -2161,7 +2170,16 @@ app.post("/api/voice/tts", async (req: Request, res: Response) => {
         },
       },
       {
+        name: "flash-lite-tts-puck-boy",
         model: "gemini-3.8-flash-lite-tts",
+        parts: [
+          {
+            text: cleanText,
+            speechMetadata: {
+              style: boyVoiceStyle,
+            },
+          },
+        ],
         config: {
           responseModalities: ["AUDIO"],
           speechConfig: {
@@ -2181,30 +2199,24 @@ app.post("/api/voice/tts", async (req: Request, res: Response) => {
           contents: [
             {
               role: "user",
-              parts: [
-                {
-                  text: cleanText,
-                  speechMetadata: {
-                    speaker: "Candinho",
-                    style: boyVoiceStyle,
-                  },
-                },
-              ],
+              parts: attempt.parts as any,
             },
           ],
-          config: attempt.config,
+          config: attempt.config as any,
         });
 
         const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
         if (base64Audio) {
+          const rawWav = Buffer.from(base64Audio, "base64");
+          const boyWav = transformarWavParaVozMenino(rawWav, 1.24);
           return res.status(200).json({
-            audioBase64: base64Audio,
+            audioBase64: boyWav.toString("base64"),
             mimeType: "audio/wav",
           });
         }
       } catch (err) {
         lastError = err;
-        console.warn(`TTS fallback (${attempt.model}):`, err instanceof Error ? err.message : err);
+        console.warn(`TTS fallback (${attempt.name}):`, err instanceof Error ? err.message : err);
       }
     }
 
