@@ -15790,14 +15790,129 @@ function extrairNome(mensagem) {
   return null;
 }
 
+// src/utils/boyVoiceProcessor.ts
+function transformarWavParaVozMenino(wavBuffer, pitchFactor = 1.24) {
+  if (wavBuffer.length < 44 || wavBuffer.toString("ascii", 0, 4) !== "RIFF" || wavBuffer.toString("ascii", 8, 12) !== "WAVE") {
+    return wavBuffer;
+  }
+  let offset = 12;
+  let audioFormat = 1;
+  let numChannels = 1;
+  let sampleRate = 24e3;
+  let bitsPerSample = 16;
+  let dataOffset = -1;
+  let dataSize = 0;
+  while (offset + 8 <= wavBuffer.length) {
+    const chunkId = wavBuffer.toString("ascii", offset, offset + 4);
+    const chunkSize = wavBuffer.readUInt32LE(offset + 4);
+    const bodyStart = offset + 8;
+    if (chunkId === "fmt " && bodyStart + 16 <= wavBuffer.length) {
+      audioFormat = wavBuffer.readUInt16LE(bodyStart);
+      numChannels = wavBuffer.readUInt16LE(bodyStart + 2);
+      sampleRate = wavBuffer.readUInt32LE(bodyStart + 4);
+      bitsPerSample = wavBuffer.readUInt16LE(bodyStart + 14);
+    } else if (chunkId === "data") {
+      dataOffset = bodyStart;
+      dataSize = Math.min(chunkSize, wavBuffer.length - bodyStart);
+      break;
+    }
+    offset = bodyStart + chunkSize + chunkSize % 2;
+  }
+  if (audioFormat !== 1 || numChannels !== 1 || bitsPerSample !== 16 || dataOffset < 0 || dataSize < 2048) {
+    return wavBuffer;
+  }
+  const numSamples = Math.floor(dataSize / 2);
+  const input = new Int16Array(numSamples);
+  for (let i = 0; i < numSamples; i++) {
+    input[i] = wavBuffer.readInt16LE(dataOffset + i * 2);
+  }
+  const stretchedLen = Math.round(numSamples * pitchFactor);
+  const stretched = new Float32Array(stretchedLen);
+  const winSize = Math.max(480, Math.round(sampleRate * 0.036));
+  const overlap = Math.round(winSize * 0.25);
+  const synHop = winSize - overlap;
+  const searchRadius = Math.round(sampleRate * 0.012);
+  const firstLen = Math.min(winSize, numSamples, stretchedLen);
+  for (let i = 0; i < firstLen; i++) {
+    stretched[i] = input[i];
+  }
+  let outPos = synHop;
+  let prevInEnd = winSize;
+  while (outPos + winSize < stretchedLen) {
+    const targetInPos = Math.round(outPos / pitchFactor);
+    const naturalInPos = prevInEnd - overlap;
+    const minCand = Math.max(0, targetInPos - searchRadius);
+    const maxCand = Math.min(numSamples - winSize - 1, targetInPos + searchRadius);
+    let bestInPos = Math.max(0, Math.min(numSamples - winSize - 1, naturalInPos));
+    if (maxCand >= minCand) {
+      let bestSad = Infinity;
+      for (let cand = minCand; cand <= maxCand; cand += 2) {
+        let sad = 0;
+        for (let j = 0; j < overlap; j += 2) {
+          const diff = stretched[outPos + j] - input[cand + j];
+          sad += diff < 0 ? -diff : diff;
+          if (sad >= bestSad) break;
+        }
+        if (sad < bestSad) {
+          bestSad = sad;
+          bestInPos = cand;
+        }
+      }
+    }
+    for (let j = 0; j < overlap; j++) {
+      const alpha = 0.5 * (1 - Math.cos(Math.PI * j / overlap));
+      stretched[outPos + j] = stretched[outPos + j] * (1 - alpha) + input[bestInPos + j] * alpha;
+    }
+    for (let j = overlap; j < winSize; j++) {
+      stretched[outPos + j] = input[bestInPos + j];
+    }
+    prevInEnd = bestInPos + winSize;
+    outPos += synHop;
+  }
+  const outputWav = Buffer.alloc(44 + numSamples * 2);
+  outputWav.write("RIFF", 0, 4, "ascii");
+  outputWav.writeUInt32LE(36 + numSamples * 2, 4);
+  outputWav.write("WAVE", 8, 4, "ascii");
+  outputWav.write("fmt ", 12, 4, "ascii");
+  outputWav.writeUInt32LE(16, 16);
+  outputWav.writeUInt16LE(1, 20);
+  outputWav.writeUInt16LE(1, 22);
+  outputWav.writeUInt32LE(sampleRate, 24);
+  outputWav.writeUInt32LE(sampleRate * 2, 28);
+  outputWav.writeUInt16LE(2, 32);
+  outputWav.writeUInt16LE(16, 34);
+  outputWav.write("data", 36, 4, "ascii");
+  outputWav.writeUInt32LE(numSamples * 2, 40);
+  const scale = (stretchedLen - 1) / Math.max(1, numSamples - 1);
+  for (let i = 0; i < numSamples; i++) {
+    const pos = i * scale;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = stretched[idx] ?? 0;
+    const s1 = stretched[Math.min(idx + 1, stretchedLen - 1)] ?? s0;
+    const sample = Math.max(-32768, Math.min(32767, Math.round(s0 + (s1 - s0) * frac)));
+    outputWav.writeInt16LE(sample, 44 + i * 2);
+  }
+  return outputWav;
+}
+
 // server.ts
 var app = (0, import_express.default)();
 var PORT = 3e3;
-app.use(import_express.default.json());
-app.use(import_express.default.urlencoded({ extended: true }));
+app.use(import_express.default.json({ limit: "15mb" }));
+app.use(import_express.default.urlencoded({ extended: true, limit: "15mb" }));
 var apiKey = process.env.GEMINI_API_KEY || "";
 var ai = apiKey ? new import_genai.GoogleGenAI({
   apiKey,
+  httpOptions: {
+    headers: {
+      "User-Agent": "aistudio-build"
+    }
+  }
+}) : null;
+var ttsAi = apiKey ? new import_genai.GoogleGenAI({
+  apiKey,
+  apiVersion: "v1beta",
   httpOptions: {
     headers: {
       "User-Agent": "aistudio-build"
@@ -17646,6 +17761,156 @@ app.post("/api/groq", async (req, res) => {
   } catch (error) {
     console.error("Erro Geral no Servidor:", error);
     return res.status(200).json({ reply: "Ops! Minhas tintas secaram um pouquinho. Pode repetir o que disse? \u{1F3A8}" });
+  }
+});
+app.post("/api/voice/transcribe", async (req, res) => {
+  try {
+    const { audioBase64, mimeType } = req.body || {};
+    if (!audioBase64 || typeof audioBase64 !== "string") {
+      return res.status(400).json({ error: "\xC1udio n\xE3o enviado." });
+    }
+    if (!ai && !ttsAi) {
+      return res.status(503).json({ error: "Transcri\xE7\xE3o de \xE1udio por IA indispon\xEDvel sem chave configurada." });
+    }
+    const cleanBase64 = audioBase64.includes(",") ? audioBase64.split(",")[1] : audioBase64;
+    const safeMime = typeof mimeType === "string" && mimeType.startsWith("audio/") ? mimeType.split(";")[0] : "audio/webm";
+    const audioPart = {
+      inlineData: {
+        mimeType: safeMime,
+        data: cleanBase64
+      }
+    };
+    const promptPart = {
+      text: "Transcreva exatamente o que foi falado em portugu\xEAs brasileiro. Retorne apenas o texto falado, sem aspas nem explica\xE7\xF5es."
+    };
+    const attempts = [];
+    if (ttsAi) {
+      attempts.push({ client: ttsAi, model: "gemini-3.5-transcribe" });
+      attempts.push({ client: ttsAi, model: "gemini-4-hydrogen" });
+    }
+    if (ai) {
+      attempts.push({ client: ai, model: "gemini-3.5-transcribe" });
+      attempts.push({ client: ai, model: "gemini-4-hydrogen" });
+    }
+    let lastError = null;
+    for (const attempt of attempts) {
+      try {
+        const response = await attempt.client.models.generateContent({
+          model: attempt.model,
+          contents: {
+            parts: [audioPart, promptPart]
+          }
+        });
+        const transcript = (response.text || "").trim();
+        return res.status(200).json({ text: transcript });
+      } catch (err) {
+        lastError = err;
+        console.warn(`Falha na transcri\xE7\xE3o com ${attempt.model}:`, err instanceof Error ? err.message : err);
+      }
+    }
+    console.error("Erro em /api/voice/transcribe ap\xF3s tentativas:", lastError);
+    return res.status(500).json({
+      error: "N\xE3o consegui entender o \xE1udio agora. Tente falar novamente ou digitar!"
+    });
+  } catch (error) {
+    console.error("Erro em /api/voice/transcribe:", error);
+    return res.status(500).json({
+      error: "N\xE3o consegui entender o \xE1udio agora. Tente falar novamente ou digitar!"
+    });
+  }
+});
+app.post("/api/voice/tts", async (req, res) => {
+  try {
+    const { text } = req.body || {};
+    if (!text || typeof text !== "string" || !text.trim()) {
+      return res.status(400).json({ error: "Texto \xE9 obrigat\xF3rio para gerar \xE1udio." });
+    }
+    if (!ttsAi) {
+      return res.status(503).json({ error: "TTS por IA indispon\xEDvel; usando voz do navegador." });
+    }
+    let cleanText = text.trim();
+    if (cleanText.length > 1600) {
+      const slice = cleanText.slice(0, 1600);
+      const lastPeriod = Math.max(slice.lastIndexOf("."), slice.lastIndexOf("!"), slice.lastIndexOf("?"));
+      cleanText = lastPeriod > 800 ? slice.slice(0, lastPeriod + 1) : slice;
+    }
+    const boyVoiceStyle = "Voz alegre, animada e curiosa de menino brasileiro de 9 anos conversando com entusiasmo em portugu\xEAs do Brasil";
+    const attempts = [
+      {
+        name: "flash-tts-puck-boy",
+        model: "gemini-3.8-flash-tts",
+        parts: [
+          {
+            text: cleanText,
+            speechMetadata: {
+              style: boyVoiceStyle
+            }
+          }
+        ],
+        config: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: "Puck" }
+            }
+          }
+        }
+      },
+      {
+        name: "flash-lite-tts-puck-boy",
+        model: "gemini-3.8-flash-lite-tts",
+        parts: [
+          {
+            text: cleanText,
+            speechMetadata: {
+              style: boyVoiceStyle
+            }
+          }
+        ],
+        config: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: "Puck" }
+            }
+          }
+        }
+      }
+    ];
+    let lastError = null;
+    for (const attempt of attempts) {
+      try {
+        const response = await ttsAi.models.generateContent({
+          model: attempt.model,
+          contents: [
+            {
+              role: "user",
+              parts: attempt.parts
+            }
+          ],
+          config: attempt.config
+        });
+        const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+        if (base64Audio) {
+          const rawWav = Buffer.from(base64Audio, "base64");
+          const boyWav = transformarWavParaVozMenino(rawWav, 1.24);
+          return res.status(200).json({
+            audioBase64: boyWav.toString("base64"),
+            mimeType: "audio/wav"
+          });
+        }
+      } catch (err) {
+        lastError = err;
+        console.warn(`TTS fallback (${attempt.name}):`, err instanceof Error ? err.message : err);
+      }
+    }
+    console.error("Erro em /api/voice/tts ap\xF3s tentativas:", lastError);
+    return res.status(502).json({ error: "N\xE3o foi poss\xEDvel gerar a voz do Candinho agora." });
+  } catch (error) {
+    console.error("Erro em /api/voice/tts:", error);
+    return res.status(500).json({
+      error: "Erro ao gerar \xE1udio no servidor."
+    });
   }
 });
 async function startServer() {
