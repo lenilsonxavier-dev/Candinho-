@@ -15791,7 +15791,47 @@ function extrairNome(mensagem) {
 }
 
 // src/utils/boyVoiceProcessor.ts
-function transformarWavParaVozMenino(wavBuffer, pitchFactor = 1.24) {
+function estimarF0Mediano(samples, sampleRate) {
+  const win = Math.max(256, Math.round(sampleRate * 0.036));
+  const half = Math.floor(win / 2);
+  const minTau = Math.max(2, Math.floor(sampleRate / 420));
+  const maxTau = Math.min(half - 1, Math.floor(sampleRate / 75));
+  if (maxTau <= minTau || samples.length < win) return 0;
+  const step = Math.max(half, Math.floor(samples.length / 45));
+  const f0s = [];
+  for (let start = 0; start + win < samples.length; start += step) {
+    let energy = 0;
+    for (let i = 0; i < win; i++) {
+      const s = samples[start + i] / 32768;
+      energy += s * s;
+    }
+    if (Math.sqrt(energy / win) < 0.03) continue;
+    const d = new Float32Array(maxTau + 1);
+    let runningSum = 0;
+    let bestTau = -1;
+    for (let tau = 1; tau <= maxTau; tau++) {
+      let sum = 0;
+      for (let j = 0; j < half; j += 2) {
+        const diff = (samples[start + j] - samples[start + j + tau]) / 32768;
+        sum += diff * diff;
+      }
+      d[tau] = sum;
+      runningSum += sum;
+      const cmnd = runningSum > 0 ? d[tau] * tau / runningSum : 1;
+      if (tau >= minTau && cmnd < 0.16) {
+        bestTau = tau;
+        break;
+      }
+    }
+    if (bestTau > 0) {
+      f0s.push(sampleRate / bestTau);
+    }
+  }
+  if (f0s.length === 0) return 0;
+  f0s.sort((a, b) => a - b);
+  return f0s[Math.floor(f0s.length / 2)];
+}
+function transformarWavParaVozMenino(wavBuffer, targetBoyHz = 232) {
   if (wavBuffer.length < 44 || wavBuffer.toString("ascii", 0, 4) !== "RIFF" || wavBuffer.toString("ascii", 8, 12) !== "WAVE") {
     return wavBuffer;
   }
@@ -15826,6 +15866,12 @@ function transformarWavParaVozMenino(wavBuffer, pitchFactor = 1.24) {
   for (let i = 0; i < numSamples; i++) {
     input[i] = wavBuffer.readInt16LE(dataOffset + i * 2);
   }
+  const currentF0 = estimarF0Mediano(input, sampleRate);
+  if (currentF0 >= 200) {
+    return wavBuffer;
+  }
+  const rawFactor = currentF0 > 80 ? targetBoyHz / currentF0 : 1.32;
+  const pitchFactor = Math.max(1.08, Math.min(1.48, rawFactor));
   const stretchedLen = Math.round(numSamples * pitchFactor);
   const stretched = new Float32Array(stretchedLen);
   const winSize = Math.max(480, Math.round(sampleRate * 0.036));
@@ -17819,6 +17865,8 @@ app.post("/api/voice/transcribe", async (req, res) => {
     });
   }
 });
+var ttsAudioCache = /* @__PURE__ */ new Map();
+var TTS_CACHE_MAX = 150;
 app.post("/api/voice/tts", async (req, res) => {
   try {
     const { text } = req.body || {};
@@ -17834,19 +17882,19 @@ app.post("/api/voice/tts", async (req, res) => {
       const lastPeriod = Math.max(slice.lastIndexOf("."), slice.lastIndexOf("!"), slice.lastIndexOf("?"));
       cleanText = lastPeriod > 800 ? slice.slice(0, lastPeriod + 1) : slice;
     }
-    const boyVoiceStyle = "Voz alegre, animada e curiosa de menino brasileiro de 9 anos conversando com entusiasmo em portugu\xEAs do Brasil";
+    const cacheKey = cleanText.toLowerCase();
+    const cachedBase64 = ttsAudioCache.get(cacheKey);
+    if (cachedBase64) {
+      return res.status(200).json({
+        audioBase64: cachedBase64,
+        mimeType: "audio/wav"
+      });
+    }
+    const boyVoiceStyle = "Voz infantil masculina aut\xEAntica de um menino brasileiro de 9 anos, alegre, animada e curiosa, falando portugu\xEAs do Brasil";
     const attempts = [
       {
-        name: "flash-tts-puck-boy",
+        name: "flash-tts-Puck",
         model: "gemini-3.8-flash-tts",
-        parts: [
-          {
-            text: cleanText,
-            speechMetadata: {
-              style: boyVoiceStyle
-            }
-          }
-        ],
         config: {
           responseModalities: ["AUDIO"],
           speechConfig: {
@@ -17857,16 +17905,8 @@ app.post("/api/voice/tts", async (req, res) => {
         }
       },
       {
-        name: "flash-lite-tts-puck-boy",
+        name: "flash-lite-tts-Puck",
         model: "gemini-3.8-flash-lite-tts",
-        parts: [
-          {
-            text: cleanText,
-            speechMetadata: {
-              style: boyVoiceStyle
-            }
-          }
-        ],
         config: {
           responseModalities: ["AUDIO"],
           speechConfig: {
@@ -17878,6 +17918,7 @@ app.post("/api/voice/tts", async (req, res) => {
       }
     ];
     let lastError = null;
+    let isQuotaError = false;
     for (const attempt of attempts) {
       try {
         const response = await ttsAi.models.generateContent({
@@ -17885,7 +17926,14 @@ app.post("/api/voice/tts", async (req, res) => {
           contents: [
             {
               role: "user",
-              parts: attempt.parts
+              parts: [
+                {
+                  text: cleanText,
+                  speechMetadata: {
+                    style: boyVoiceStyle
+                  }
+                }
+              ]
             }
           ],
           config: attempt.config
@@ -17893,16 +17941,31 @@ app.post("/api/voice/tts", async (req, res) => {
         const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
         if (base64Audio) {
           const rawWav = Buffer.from(base64Audio, "base64");
-          const boyWav = transformarWavParaVozMenino(rawWav, 1.24);
+          const boyWav = transformarWavParaVozMenino(rawWav);
+          const finalBase64 = boyWav.toString("base64");
+          if (ttsAudioCache.size >= TTS_CACHE_MAX) {
+            const firstKey = ttsAudioCache.keys().next().value;
+            if (firstKey) ttsAudioCache.delete(firstKey);
+          }
+          ttsAudioCache.set(cacheKey, finalBase64);
           return res.status(200).json({
-            audioBase64: boyWav.toString("base64"),
+            audioBase64: finalBase64,
             mimeType: "audio/wav"
           });
         }
       } catch (err) {
         lastError = err;
-        console.warn(`TTS fallback (${attempt.name}):`, err instanceof Error ? err.message : err);
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")) {
+          isQuotaError = true;
+        }
+        console.warn(`TTS fallback (${attempt.name}):`, msg);
       }
+    }
+    if (isQuotaError) {
+      return res.status(429).json({
+        error: "Cota gratuita di\xE1ria da voz infantil atingida no momento. Para uso cont\xEDnuo, selecione uma chave com faturamento em Settings > Secrets."
+      });
     }
     console.error("Erro em /api/voice/tts ap\xF3s tentativas:", lastError);
     return res.status(502).json({ error: "N\xE3o foi poss\xEDvel gerar a voz do Candinho agora." });
