@@ -8,14 +8,24 @@ import {
   Copy,
   Check,
   Share2,
-  ExternalLink,
   MessageCircle,
-  Link as LinkIcon
+  Mic,
+  Volume2,
+  VolumeX,
+  Square,
+  Loader2
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { bibliotecaCultural } from "./data/bibliotecaCultural";
 import { resolverMensagemLocalmente, extrairNome } from "./utils/conversationalEngine";
 import Typewriter from "./components/Typewriter";
+import {
+  SpeechRecognitionLike,
+  getSpeechRecognitionConstructor,
+  limparTextoParaFala,
+  escolherVozPortugues,
+  blobToBase64
+} from "./utils/speechUtils";
 
 interface ImagePayload {
   imagemUrl: string;
@@ -76,8 +86,63 @@ export default function App() {
   const [copiedShareLink, setCopiedShareLink] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
+  // Voice & Audio states (Microfone, Saída de áudio e Alto-falante)
+  const [autoSpeak, setAutoSpeak] = useState<boolean>(() => {
+    if (typeof window === "undefined") return true;
+    return localStorage.getItem("candinho_auto_speak") !== "false";
+  });
+  const [audioVolume, setAudioVolume] = useState<number>(() => {
+    if (typeof window === "undefined") return 1;
+    const saved = Number(localStorage.getItem("candinho_audio_volume"));
+    return !Number.isNaN(saved) && saved >= 0 && saved <= 1 ? saved : 1;
+  });
+  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+  const [loadingAudioMessageId, setLoadingAudioMessageId] = useState<string | null>(null);
+  const [voiceState, setVoiceState] = useState<"idle" | "listening" | "transcribing">("idle");
+  const [liveTranscript, setLiveTranscript] = useState<string>("");
+  const [micLevel, setMicLevel] = useState<number>(0);
+
   const chatEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  const autoSpeakRef = useRef(autoSpeak);
+  const audioVolumeRef = useRef(audioVolume);
+  const audioCacheRef = useRef<Map<string, string>>(new Map());
+  const currentAudioRef = useRef<HTMLAudioElement | null>(null);
+  const playerAudioRef = useRef<HTMLAudioElement | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  const speechSessionRef = useRef<number>(0);
+  const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const speechStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const micCancelledRef = useRef<boolean>(false);
+  const micLevelRafRef = useRef<number | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const recordingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stopSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recognitionWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const liveTranscriptRef = useRef<string>("");
+  const handleSendRef = useRef<(text: string) => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    autoSpeakRef.current = autoSpeak;
+    localStorage.setItem("candinho_auto_speak", String(autoSpeak));
+  }, [autoSpeak]);
+
+  useEffect(() => {
+    audioVolumeRef.current = audioVolume;
+    localStorage.setItem("candinho_audio_volume", String(audioVolume));
+    if (currentAudioRef.current) {
+      currentAudioRef.current.volume = audioVolume;
+    }
+    if (playerAudioRef.current) {
+      playerAudioRef.current.volume = audioVolume;
+    }
+  }, [audioVolume]);
 
   // Initial welcome message
   useEffect(() => {
@@ -122,10 +187,337 @@ export default function App() {
     }
   }, [isProcessing]);
 
+  // Preload browser speech synthesis voices & cleanup audio resources on unmount
+  useEffect(() => {
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.getVoices();
+      const handleVoicesChanged = () => {
+        window.speechSynthesis.getVoices();
+      };
+      window.speechSynthesis.addEventListener?.("voiceschanged", handleVoicesChanged);
+      return () => {
+        window.speechSynthesis.removeEventListener?.("voiceschanged", handleVoicesChanged);
+      };
+    }
+  }, []);
+
+  // Desbloqueia o elemento de áudio e a síntese do navegador sincronamente no clique do usuário
+  const unlockAudioOnGesture = useCallback(() => {
+    if (typeof window === "undefined") return;
+    const SILENT_WAV =
+      "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+    try {
+      if (!playerAudioRef.current) {
+        const audio = new Audio();
+        audio.setAttribute("playsinline", "true");
+        playerAudioRef.current = audio;
+      }
+      const audio = playerAudioRef.current;
+      // WAV silencioso mínimo (1 sample) para liberar reprodução após fetch assíncrono
+      if (!audio.src || audio.paused) {
+        audio.src = SILENT_WAV;
+        audio.volume = 0;
+        const p = audio.play();
+        if (p && typeof p.then === "function") {
+          p.then(() => {
+            if (audio.src === SILENT_WAV) {
+              audio.pause();
+              audio.currentTime = 0;
+            }
+            audio.volume = audioVolumeRef.current;
+          }).catch(() => {
+            audio.volume = audioVolumeRef.current;
+          });
+        }
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      if ("speechSynthesis" in window) {
+        window.speechSynthesis.resume();
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const stopSpeaking = useCallback(() => {
+    speechSessionRef.current += 1;
+    if (speechStartTimerRef.current) {
+      clearTimeout(speechStartTimerRef.current);
+      speechStartTimerRef.current = null;
+    }
+    if (ttsAbortRef.current) {
+      ttsAbortRef.current.abort();
+      ttsAbortRef.current = null;
+    }
+    if (currentAudioRef.current) {
+      currentAudioRef.current.onended = null;
+      currentAudioRef.current.onerror = null;
+      currentAudioRef.current.pause();
+      currentAudioRef.current.currentTime = 0;
+      currentAudioRef.current = null;
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    utteranceRef.current = null;
+    setSpeakingMessageId(null);
+    setLoadingAudioMessageId(null);
+  }, []);
+
+  const speakWithBrowserSynthesis = useCallback(
+    (messageId: string, cleanText: string, sessionId: number) => {
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+        setSpeakingMessageId(null);
+        setLoadingAudioMessageId(null);
+        return false;
+      }
+
+      try {
+        window.speechSynthesis.cancel();
+        const voices = window.speechSynthesis.getVoices();
+        const ptVoice = escolherVozPortugues(voices);
+
+        // Divide em trechos naturais para evitar cortes em falas longas no navegador
+        const rawParts = cleanText.match(/[^.!?]+[.!?]*/g) || [cleanText];
+        const chunks: string[] = [];
+        let buffer = "";
+        for (const part of rawParts) {
+          const trimmed = part.trim();
+          if (!trimmed) continue;
+          if ((buffer + " " + trimmed).trim().length <= 210) {
+            buffer = (buffer + " " + trimmed).trim();
+          } else {
+            if (buffer) chunks.push(buffer);
+            buffer = trimmed;
+          }
+        }
+        if (buffer) chunks.push(buffer);
+        if (chunks.length === 0) chunks.push(cleanText);
+
+        setLoadingAudioMessageId(null);
+        setSpeakingMessageId(messageId);
+
+        let index = 0;
+        const speakNextChunk = () => {
+          if (speechSessionRef.current !== sessionId) return;
+          if (index >= chunks.length) {
+            setSpeakingMessageId(null);
+            utteranceRef.current = null;
+            return;
+          }
+
+          const utterance = new SpeechSynthesisUtterance(chunks[index]);
+          utterance.lang = "pt-BR";
+          if (ptVoice) utterance.voice = ptVoice;
+          utterance.rate = 1.0;
+          utterance.pitch = 1.05;
+          utterance.volume = audioVolumeRef.current;
+
+          utterance.onend = () => {
+            if (speechSessionRef.current !== sessionId) return;
+            index += 1;
+            speakNextChunk();
+          };
+          utterance.onerror = () => {
+            if (speechSessionRef.current !== sessionId) return;
+            setSpeakingMessageId(null);
+            utteranceRef.current = null;
+          };
+
+          utteranceRef.current = utterance;
+          window.speechSynthesis.resume();
+          window.speechSynthesis.speak(utterance);
+        };
+
+        // Pequeno atraso após cancel() evita bug conhecido do Chrome que cancela a fala seguinte
+        speechStartTimerRef.current = setTimeout(() => {
+          speechStartTimerRef.current = null;
+          speakNextChunk();
+        }, 60);
+        return true;
+      } catch (err) {
+        console.error("Erro na síntese de voz do navegador:", err);
+        setSpeakingMessageId(null);
+        setLoadingAudioMessageId(null);
+        return false;
+      }
+    },
+    []
+  );
+
+  const playCachedAudioUrl = useCallback(
+    async (messageId: string, url: string, sessionId: number) => {
+      return new Promise<boolean>((resolve) => {
+        if (speechSessionRef.current !== sessionId) {
+          resolve(false);
+          return;
+        }
+        if (!playerAudioRef.current) {
+          const created = new Audio();
+          created.setAttribute("playsinline", "true");
+          playerAudioRef.current = created;
+        }
+        const audio = playerAudioRef.current;
+        audio.onended = null;
+        audio.onerror = null;
+        audio.pause();
+        audio.src = url;
+        audio.currentTime = 0;
+        audio.volume = audioVolumeRef.current;
+        currentAudioRef.current = audio;
+
+        audio.onended = () => {
+          if (currentAudioRef.current === audio) {
+            currentAudioRef.current = null;
+          }
+          if (speechSessionRef.current === sessionId) {
+            setSpeakingMessageId(null);
+          }
+          resolve(true);
+        };
+
+        audio.onerror = () => {
+          if (currentAudioRef.current === audio) {
+            currentAudioRef.current = null;
+          }
+          resolve(false);
+        };
+
+        setLoadingAudioMessageId(null);
+        setSpeakingMessageId(messageId);
+        audio.play().catch((err) => {
+          console.warn("Reprodução direta bloqueada ou falhou, tentando fallback:", err);
+          if (currentAudioRef.current === audio) {
+            currentAudioRef.current = null;
+          }
+          resolve(false);
+        });
+      });
+    },
+    []
+  );
+
+  const speakMessage = useCallback(
+    async (messageId: string, rawText: string) => {
+      const cleanText = limparTextoParaFala(rawText);
+      if (!cleanText) return;
+
+      stopSpeaking();
+      const sessionId = speechSessionRef.current;
+
+      const cachedUrl = audioCacheRef.current.get(messageId);
+      if (cachedUrl) {
+        const played = await playCachedAudioUrl(messageId, cachedUrl, sessionId);
+        if (!played && speechSessionRef.current === sessionId) {
+          speakWithBrowserSynthesis(messageId, cleanText, sessionId);
+        }
+        return;
+      }
+
+      const isStaticHost =
+        typeof window !== "undefined" && window.location.hostname.includes("github.io");
+
+      if (!isStaticHost) {
+        let timeoutId: ReturnType<typeof setTimeout> | null = null;
+        try {
+          setLoadingAudioMessageId(messageId);
+          const controller = new AbortController();
+          ttsAbortRef.current = controller;
+          timeoutId = setTimeout(() => controller.abort(), 7000);
+
+          const res = await fetch("/api/voice/tts", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text: cleanText }),
+            signal: controller.signal
+          });
+
+          if (timeoutId) clearTimeout(timeoutId);
+          if (speechSessionRef.current !== sessionId) return;
+
+          if (res.ok) {
+            const data = await res.json();
+            if (data.audioBase64) {
+              const byteChars = atob(data.audioBase64);
+              const byteArray = new Uint8Array(byteChars.length);
+              for (let i = 0; i < byteChars.length; i++) {
+                byteArray[i] = byteChars.charCodeAt(i);
+              }
+              const wavBlob = new Blob([byteArray], { type: data.mimeType || "audio/wav" });
+              const blobUrl = URL.createObjectURL(wavBlob);
+              audioCacheRef.current.set(messageId, blobUrl);
+
+              const played = await playCachedAudioUrl(messageId, blobUrl, sessionId);
+              if (played || speechSessionRef.current !== sessionId) return;
+            }
+          }
+        } catch (err) {
+          if (timeoutId) clearTimeout(timeoutId);
+          if (speechSessionRef.current !== sessionId) return;
+          console.warn("TTS servidor indisponível ou lento, usando voz do navegador:", err);
+        } finally {
+          if (timeoutId) clearTimeout(timeoutId);
+          ttsAbortRef.current = null;
+        }
+      }
+
+      if (speechSessionRef.current === sessionId) {
+        const ok = speakWithBrowserSynthesis(messageId, cleanText, sessionId);
+        if (!ok) {
+          setToastMessage("Não foi possível reproduzir o áudio neste navegador. 🔇");
+          setTimeout(() => setToastMessage(null), 3000);
+        }
+      }
+    },
+    [playCachedAudioUrl, speakWithBrowserSynthesis, stopSpeaking]
+  );
+
+  const cleanupMicResources = useCallback(() => {
+    if (recordingTimeoutRef.current) {
+      clearTimeout(recordingTimeoutRef.current);
+      recordingTimeoutRef.current = null;
+    }
+    if (stopSafetyTimerRef.current) {
+      clearTimeout(stopSafetyTimerRef.current);
+      stopSafetyTimerRef.current = null;
+    }
+    if (recognitionWatchdogRef.current) {
+      clearTimeout(recognitionWatchdogRef.current);
+      recognitionWatchdogRef.current = null;
+    }
+    if (micLevelRafRef.current !== null) {
+      cancelAnimationFrame(micLevelRafRef.current);
+      micLevelRafRef.current = null;
+    }
+    if (audioContextRef.current) {
+      audioContextRef.current.close().catch(() => {});
+      audioContextRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+      mediaStreamRef.current = null;
+    }
+    setMicLevel(0);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopSpeaking();
+      cleanupMicResources();
+      audioCacheRef.current.forEach((url) => URL.revokeObjectURL(url));
+      audioCacheRef.current.clear();
+    };
+  }, [cleanupMicResources, stopSpeaking]);
+
   // Handle Send message
   const handleSend = async (text: string) => {
     const queryText = text.trim();
     if (!queryText || isProcessing) return;
+
+    stopSpeaking();
 
     // Direct name extraction client-side for immediate state updates & persistence
     const nomeEncontrado = extrairNome(queryText);
@@ -277,6 +669,9 @@ export default function App() {
       };
 
       setMessages((prev) => [...prev, botMessage]);
+      if (autoSpeakRef.current) {
+        void speakMessage(botMessage.id, botMessage.text);
+      }
     } catch (error) {
       console.error(error);
       let fallbackText = localResult?.reply || "Ops! Minha paleta bagunçou. Pode repetir? 🎨";
@@ -335,14 +730,20 @@ export default function App() {
         isImageRequested: shouldAutoShowImage
       };
       setMessages((prev) => [...prev, errorMessage]);
+      if (autoSpeakRef.current) {
+        void speakMessage(errorMessage.id, errorMessage.text);
+      }
     } finally {
       setIsProcessing(false);
     }
   };
 
+  handleSendRef.current = handleSend;
+
   const handleKeyPress = (e: React.KeyboardEvent) => {
     if (e.key === "Enter") {
-      handleSend(inputValue);
+      unlockAudioOnGesture();
+      void handleSend(inputValue);
     }
   };
 
@@ -354,23 +755,48 @@ export default function App() {
     );
   };
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
     setTimeout(() => {
       setToastMessage((prev) => (prev === msg ? null : prev));
     }, 3000);
-  };
+  }, []);
+
+  const copyTextSafely = useCallback(async (text: string) => {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fallback para iframes onde navigator.clipboard pode ser bloqueado
+      }
+    }
+    try {
+      const textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      textarea.style.pointerEvents = "none";
+      document.body.appendChild(textarea);
+      textarea.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(textarea);
+      return ok;
+    } catch {
+      return false;
+    }
+  }, []);
 
   const handleCopyResponse = async (id: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextSafely(text);
+    if (ok) {
       setCopiedMessageId(id);
       showToast("Resposta copiada para a área de transferência! 📋");
       setTimeout(() => {
         setCopiedMessageId((prev) => (prev === id ? null : prev));
       }, 2500);
-    } catch (err) {
-      console.error("Erro ao copiar resposta:", err);
+    } else {
       showToast("Não foi possível copiar automaticamente. 😕");
     }
   };
@@ -402,25 +828,23 @@ export default function App() {
       }
     }
 
-    try {
-      await navigator.clipboard.writeText(url);
+    const copied = await copyTextSafely(url);
+    if (copied) {
       setCopiedShareLink(true);
       showToast("Link copiado com sucesso! 🔗");
       setTimeout(() => setCopiedShareLink(false), 3000);
-    } catch {
-      // ignore
     }
     setShowShareModal(true);
   };
 
   const handleCopyShareLinkDirect = async () => {
-    try {
-      await navigator.clipboard.writeText(getShareUrl());
+    const ok = await copyTextSafely(getShareUrl());
+    if (ok) {
       setCopiedShareLink(true);
       showToast("Link copiado para a área de transferência! 🔗");
       setTimeout(() => setCopiedShareLink(false), 2500);
-    } catch (err) {
-      console.error(err);
+    } else {
+      showToast("Não foi possível copiar o link automaticamente. 😕");
     }
   };
 
@@ -429,6 +853,9 @@ export default function App() {
   };
 
   const confirmReset = () => {
+    stopSpeaking();
+    audioCacheRef.current.forEach((url) => URL.revokeObjectURL(url));
+    audioCacheRef.current.clear();
     localStorage.removeItem("candinho_nome_crianca");
     setNomeCrianca("");
     setMessages([
@@ -442,45 +869,394 @@ export default function App() {
     setShowResetConfirm(false);
   };
 
+  const toggleAutoSpeak = () => {
+    unlockAudioOnGesture();
+    const nextValue = !autoSpeak;
+    setAutoSpeak(nextValue);
+    if (!nextValue) {
+      stopSpeaking();
+      showToast("Saída de áudio silenciada. Você ainda pode clicar em 'Ouvir' quando quiser! 🔇");
+    } else {
+      showToast("Saída de áudio ativada! O Candinho vai responder falando com você! 🔊");
+    }
+  };
+
+  const stopVoiceInput = useCallback((cancel = false) => {
+    micCancelledRef.current = cancel;
+    if (recognitionWatchdogRef.current) {
+      clearTimeout(recognitionWatchdogRef.current);
+      recognitionWatchdogRef.current = null;
+    }
+
+    const activeRecognition = recognitionRef.current;
+    if (activeRecognition) {
+      try {
+        if (cancel) {
+          activeRecognition.abort();
+        } else {
+          activeRecognition.stop();
+        }
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+
+    const activeRecorder = mediaRecorderRef.current;
+    if (activeRecorder && activeRecorder.state !== "inactive") {
+      try {
+        activeRecorder.stop();
+      } catch {
+        // ignore
+      }
+    }
+
+    if (cancel) {
+      cleanupMicResources();
+      liveTranscriptRef.current = "";
+      setVoiceState("idle");
+      setLiveTranscript("");
+      return;
+    }
+
+    // Garantia contra travamento caso onend/onstop não dispare em alguns navegadores/iframes
+    if (stopSafetyTimerRef.current) {
+      clearTimeout(stopSafetyTimerRef.current);
+    }
+    stopSafetyTimerRef.current = setTimeout(() => {
+      stopSafetyTimerRef.current = null;
+      if (!mediaRecorderRef.current || mediaRecorderRef.current.state === "inactive") {
+        cleanupMicResources();
+        const pendingText = liveTranscriptRef.current.trim();
+        liveTranscriptRef.current = "";
+        setLiveTranscript("");
+        setVoiceState((prev) => (prev === "listening" ? "idle" : prev));
+        if (pendingText) {
+          void handleSendRef.current(pendingText);
+        }
+      }
+    }, 650);
+  }, [cleanupMicResources]);
+
+  const startMediaRecorderVoice = useCallback(async () => {
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      showToast("Seu navegador não suporta captura de microfone. Digite sua mensagem abaixo! ✏️");
+      setVoiceState("idle");
+      return;
+    }
+
+    try {
+      micCancelledRef.current = false;
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+
+      // Medidor visual real do volume do microfone
+      try {
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          audioContextRef.current = ctx;
+          const source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          source.connect(analyser);
+          const dataArray = new Uint8Array(analyser.frequencyBinCount);
+          const updateLevel = () => {
+            if (!audioContextRef.current) return;
+            analyser.getByteFrequencyData(dataArray);
+            const avg = dataArray.reduce((sum, v) => sum + v, 0) / dataArray.length;
+            setMicLevel(Math.min(100, Math.round((avg / 128) * 100)));
+            micLevelRafRef.current = requestAnimationFrame(updateLevel);
+          };
+          updateLevel();
+        }
+      } catch {
+        // Segue normalmente mesmo sem visualizador de nível
+      }
+
+      const preferredTypes = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg"];
+      const mimeType = preferredTypes.find((t) => typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(t)) || "";
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+
+      audioChunksRef.current = [];
+      mediaRecorderRef.current = recorder;
+      liveTranscriptRef.current = "";
+      setVoiceState("listening");
+      setLiveTranscript("");
+
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) {
+          audioChunksRef.current.push(event.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        cleanupMicResources();
+        mediaRecorderRef.current = null;
+
+        if (micCancelledRef.current) {
+          setVoiceState("idle");
+          setLiveTranscript("");
+          return;
+        }
+
+        const recordedBlob = new Blob(audioChunksRef.current, {
+          type: recorder.mimeType || "audio/webm"
+        });
+        audioChunksRef.current = [];
+
+        if (recordedBlob.size < 250) {
+          setVoiceState("idle");
+          showToast("Áudio muito curtinho! Tente falar um pouco mais perto do microfone. 🎤");
+          return;
+        }
+
+        try {
+          setVoiceState("transcribing");
+          const audioBase64 = await blobToBase64(recordedBlob);
+          const res = await fetch("/api/voice/transcribe", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              audioBase64,
+              mimeType: recordedBlob.type || "audio/webm"
+            })
+          });
+
+          if (!res.ok) {
+            throw new Error("Erro na transcrição");
+          }
+          const data = await res.json();
+          const transcript = (data.text || "").trim();
+          setVoiceState("idle");
+          setLiveTranscript("");
+
+          if (transcript) {
+            void handleSendRef.current(transcript);
+          } else {
+            showToast("Não entendi o que você disse. Tente falar pertinho do microfone! 🎤");
+          }
+        } catch (err) {
+          console.error("Erro ao transcrever voz:", err);
+          setVoiceState("idle");
+          setLiveTranscript("");
+          showToast("Não consegui entender o áudio agora. Tente novamente ou digite! ✏️");
+        }
+      };
+
+      recorder.start(250);
+      recordingTimeoutRef.current = setTimeout(() => {
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+          mediaRecorderRef.current.stop();
+        }
+      }, 20000);
+    } catch (err) {
+      console.error("Erro ao acessar microfone:", err);
+      cleanupMicResources();
+      setVoiceState("idle");
+      showToast("Preciso da sua permissão no microfone para te ouvir! 🎤");
+    }
+  }, [cleanupMicResources, showToast]);
+
+  const handleToggleMic = () => {
+    unlockAudioOnGesture();
+    if (isProcessing || voiceState === "transcribing") return;
+
+    if (voiceState === "listening") {
+      stopVoiceInput(false);
+      return;
+    }
+
+    stopSpeaking();
+    micCancelledRef.current = false;
+
+    const SpeechRec = getSpeechRecognitionConstructor();
+    if (!SpeechRec) {
+      void startMediaRecorderVoice();
+      return;
+    }
+
+    try {
+      const recognition = new SpeechRec();
+      recognition.lang = "pt-BR";
+      recognition.continuous = false;
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 1;
+
+      let finalTranscript = "";
+      let latestInterim = "";
+      let switchedToFallback = false;
+      let didStart = false;
+
+      recognitionRef.current = recognition;
+      liveTranscriptRef.current = "";
+      setVoiceState("listening");
+      setLiveTranscript("");
+
+      recognitionWatchdogRef.current = setTimeout(() => {
+        recognitionWatchdogRef.current = null;
+        if (!didStart && !micCancelledRef.current && recognitionRef.current === recognition) {
+          switchedToFallback = true;
+          try {
+            recognition.abort();
+          } catch {
+            // ignore
+          }
+          recognitionRef.current = null;
+          void startMediaRecorderVoice();
+        }
+      }, 1500);
+
+      recognition.onstart = () => {
+        didStart = true;
+        if (recognitionWatchdogRef.current) {
+          clearTimeout(recognitionWatchdogRef.current);
+          recognitionWatchdogRef.current = null;
+        }
+      };
+
+      recognition.onresult = (event) => {
+        didStart = true;
+        let interim = "";
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const piece = event.results[i][0]?.transcript || "";
+          if (event.results[i].isFinal) {
+            finalTranscript += piece + " ";
+          } else {
+            interim += piece;
+          }
+        }
+        latestInterim = interim;
+        const combined = (finalTranscript + interim).trim();
+        liveTranscriptRef.current = combined;
+        setLiveTranscript(combined);
+      };
+
+      recognition.onerror = (event) => {
+        if (recognitionWatchdogRef.current) {
+          clearTimeout(recognitionWatchdogRef.current);
+          recognitionWatchdogRef.current = null;
+        }
+        const errCode = event.error;
+        if (errCode === "aborted" && micCancelledRef.current) return;
+
+        if (
+          errCode === "network" ||
+          errCode === "service-not-allowed" ||
+          errCode === "language-not-supported" ||
+          errCode === "aborted"
+        ) {
+          switchedToFallback = true;
+          recognitionRef.current = null;
+          void startMediaRecorderVoice();
+          return;
+        }
+
+        if (errCode === "not-allowed") {
+          showToast("Permita o acesso ao microfone para falar com o Candinho! 🎤");
+        } else if (errCode === "no-speech") {
+          showToast("Não ouvi nenhuma palavrinha. Toque no microfone e tente de novo! 🎤");
+        } else if (errCode === "audio-capture") {
+          showToast("Nenhum microfone foi encontrado neste aparelho. 🎤");
+        } else {
+          showToast("Não foi possível usar o microfone agora. Tente novamente! 🎤");
+        }
+      };
+
+      recognition.onend = () => {
+        if (recognitionWatchdogRef.current) {
+          clearTimeout(recognitionWatchdogRef.current);
+          recognitionWatchdogRef.current = null;
+        }
+        if (stopSafetyTimerRef.current) {
+          clearTimeout(stopSafetyTimerRef.current);
+          stopSafetyTimerRef.current = null;
+        }
+        if (switchedToFallback) return;
+        recognitionRef.current = null;
+        setVoiceState("idle");
+
+        const textToSend = (finalTranscript || latestInterim || liveTranscriptRef.current).trim();
+        liveTranscriptRef.current = "";
+        setLiveTranscript("");
+
+        if (!micCancelledRef.current && textToSend) {
+          void handleSendRef.current(textToSend);
+        }
+      };
+
+      recognition.start();
+    } catch (err) {
+      console.warn("SpeechRecognition falhou ao iniciar, usando gravador:", err);
+      if (recognitionWatchdogRef.current) {
+        clearTimeout(recognitionWatchdogRef.current);
+        recognitionWatchdogRef.current = null;
+      }
+      recognitionRef.current = null;
+      void startMediaRecorderVoice();
+    }
+  };
+
   return (
     <div className="min-h-screen p-3 sm:p-6 flex flex-col items-center justify-start overflow-y-auto overflow-x-hidden font-sans transition-colors duration-500 bg-[linear-gradient(135deg,_#1a1a2e_0%,_#16213e_100%)]">
       
       {/* Main Beautiful Container */}
       <div className="w-full max-w-[800px] rounded-[24px] sm:rounded-[30px] p-3.5 sm:p-[25px] shadow-[0_15px_50px_rgba(0,0,0,0.6)] flex flex-col my-auto transition-all duration-500 border bg-[rgba(22,_33,_62,_0.95)] backdrop-blur-[15px] border-[rgba(255,_215,_0,_0.2)]">
         
-        {/* Header matching HTML precisely */}
-        <header className="flex items-center gap-3 sm:gap-5 mb-3 sm:mb-4 pb-3 sm:pb-[15px] border-b-2 border-[#e94560] relative transition-colors">
-          <img 
-            src="https://i.imgur.com/fnMYS0Z.png" 
-            alt="Candinho" 
-            className="w-[50px] h-[50px] sm:w-[70px] sm:h-[70px] rounded-full object-cover border-2 border-[#ffd700] animate-float sm:w-[80px] sm:h-[80px] flex-shrink-0 transition-all"
-            referrerPolicy="no-referrer"
-          />
-          <div className="flex-1 min-w-0 pr-28 sm:pr-48">
-            <h1 className="text-base sm:text-xl font-bold text-white leading-tight truncate flex items-center gap-2">
-              Candinho
-            </h1>
-            <p className="italic opacity-90 text-xs mt-0.5 truncate text-[#ffd700]">
-              {nomeCrianca ? `Conversando com ${nomeCrianca} 🧑‍🎨` : "Seu amigo artista 🎨"}
-            </p>
+        {/* Header with Audio Output toggle, Share and Reset */}
+        <header className="flex items-center justify-between gap-2 sm:gap-4 mb-3 sm:mb-4 pb-3 sm:pb-[15px] border-b-2 border-[#e94560] transition-colors">
+          <div className="flex items-center gap-3 sm:gap-4 min-w-0">
+            <img 
+              src="https://i.imgur.com/fnMYS0Z.png" 
+              alt="Candinho" 
+              className="w-[50px] h-[50px] sm:w-[70px] sm:h-[70px] rounded-full object-cover border-2 border-[#ffd700] animate-float flex-shrink-0 transition-all"
+              referrerPolicy="no-referrer"
+            />
+            <div className="min-w-0">
+              <h1 className="text-base sm:text-xl font-bold text-white leading-tight truncate flex items-center gap-2">
+                Candinho
+              </h1>
+              <p className="italic opacity-90 text-xs mt-0.5 truncate text-[#ffd700]">
+                {nomeCrianca ? `Conversando com ${nomeCrianca} 🧑‍🎨` : "Seu amigo artista 🎨"}
+              </p>
+            </div>
           </div>
 
-          <div className="absolute top-2 right-2 flex items-center gap-1.5 sm:gap-2">
-            <button 
-              onClick={handleShareLink}
-              className="p-1.5 sm:px-2.5 sm:py-1.5 rounded-xl bg-slate-800/80 hover:bg-[#ffd700] hover:text-slate-900 transition-all text-slate-300 flex items-center gap-1 text-xs border border-slate-700 cursor-pointer font-medium"
-              title="Compartilhar link do Candinho"
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={toggleAutoSpeak}
+              aria-pressed={autoSpeak}
+              aria-label={autoSpeak ? "Desativar saída de áudio automática" : "Ativar saída de áudio automática"}
+              className={`min-h-[40px] px-2.5 sm:px-3 py-1.5 rounded-xl transition-all flex items-center gap-1.5 text-xs border cursor-pointer font-semibold whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ffd700] ${
+                autoSpeak
+                  ? "bg-[#ffd700] text-slate-900 border-[#ffd700] hover:bg-yellow-300 shadow-sm"
+                  : "bg-slate-800/80 text-slate-300 border-slate-700 hover:bg-slate-700 hover:text-white"
+              }`}
+              title={autoSpeak ? "Saída de áudio ligada (clique para silenciar)" : "Saída de áudio desligada (clique para ligar)"}
             >
-              <Share2 size={13} />
-              <span className="hidden sm:inline">Compartilhar link</span>
+              {autoSpeak ? <Volume2 size={15} /> : <VolumeX size={15} />}
+              <span className="hidden sm:inline">{autoSpeak ? "Voz ligada" : "Sem som"}</span>
             </button>
             <button 
-              onClick={clearChat}
-              className="p-1.5 sm:px-2.5 sm:py-1.5 rounded-xl bg-slate-800/80 hover:bg-rose-500 hover:text-white transition-all text-slate-300 flex items-center gap-1 text-xs border border-slate-700 cursor-pointer font-medium"
-              title="Recomeçar conversa"
+              type="button"
+              onClick={handleShareLink}
+              className="min-h-[40px] px-2.5 sm:px-3 py-1.5 rounded-xl bg-slate-800/80 hover:bg-[#ffd700] hover:text-slate-900 transition-all text-slate-300 flex items-center gap-1.5 text-xs border border-slate-700 cursor-pointer font-medium whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ffd700]"
+              title="Compartilhar link do Candinho"
+              aria-label="Compartilhar link do Candinho"
             >
-              <Trash2 size={13} />
-              <span className="hidden sm:inline">Recomeçar</span>
+              <Share2 size={14} />
+              <span className="hidden md:inline">Compartilhar link</span>
+            </button>
+            <button 
+              type="button"
+              onClick={clearChat}
+              className="min-h-[40px] px-2.5 sm:px-3 py-1.5 rounded-xl bg-slate-800/80 hover:bg-rose-500 hover:text-white transition-all text-slate-300 flex items-center gap-1.5 text-xs border border-slate-700 cursor-pointer font-medium whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ffd700]"
+              title="Recomeçar conversa"
+              aria-label="Recomeçar conversa"
+            >
+              <Trash2 size={14} />
+              <span className="hidden md:inline">Recomeçar</span>
             </button>
           </div>
         </header>
@@ -522,13 +1298,60 @@ export default function App() {
                             <p className="whitespace-pre-line">{msg.text}</p>
                           )}
                           
-                          {/* Bot Message Action Toolbar (não exibe na mensagem de boas-vindas/apresentação inicial) */}
-                          {(msg.id !== "welcome" && msg.id !== "welcome-reset" && (msg.image && !msg.isImageRequested || true)) && (
-                            <div className="mt-3 pt-2 border-t border-indigo-400/30 flex flex-wrap items-center justify-between gap-2">
+                          {/* Bot Message Action Toolbar: Alto-falante em todas as mensagens e Copiar/Ilustração nas respostas */}
+                          <div className="mt-3 pt-2 border-t border-indigo-400/30 flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  unlockAudioOnGesture();
+                                  if (speakingMessageId === msg.id || loadingAudioMessageId === msg.id) {
+                                    stopSpeaking();
+                                  } else {
+                                    void speakMessage(msg.id, msg.text);
+                                  }
+                                }}
+                                className={`min-h-[34px] px-3 py-1 rounded-full text-[11px] sm:text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer shadow-sm whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ffd700] ${
+                                  speakingMessageId === msg.id
+                                    ? "bg-[#ffd700] text-slate-900 font-bold"
+                                    : loadingAudioMessageId === msg.id
+                                    ? "bg-indigo-800 text-[#ffd700] border border-[#ffd700]/40"
+                                    : "bg-indigo-900/60 hover:bg-[#ffd700] hover:text-slate-900 text-indigo-100 border border-indigo-300/30"
+                                }`}
+                                title={
+                                  speakingMessageId === msg.id
+                                    ? "Parar leitura no alto-falante"
+                                    : "Ouvir Candinho falar no alto-falante"
+                                }
+                                aria-label={
+                                  speakingMessageId === msg.id
+                                    ? "Parar áudio desta mensagem"
+                                    : "Ouvir esta mensagem no alto-falante"
+                                }
+                              >
+                                {loadingAudioMessageId === msg.id ? (
+                                  <>
+                                    <Loader2 size={13} className="animate-spin" />
+                                    <span>Preparando voz...</span>
+                                  </>
+                                ) : speakingMessageId === msg.id ? (
+                                  <>
+                                    <Square size={12} fill="currentColor" />
+                                    <span>Parar áudio</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Volume2 size={13} />
+                                    <span>Ouvir</span>
+                                  </>
+                                )}
+                              </button>
+
                               {msg.id !== "welcome" && msg.id !== "welcome-reset" && (
                                 <button
+                                  type="button"
                                   onClick={() => handleCopyResponse(msg.id, msg.text)}
-                                  className={`px-2.5 py-1 rounded-full text-[10px] sm:text-xs font-medium transition-all flex items-center gap-1.5 cursor-pointer shadow-sm ${
+                                  className={`min-h-[34px] px-3 py-1 rounded-full text-[11px] sm:text-xs font-medium transition-all flex items-center gap-1.5 cursor-pointer shadow-sm whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ffd700] ${
                                     copiedMessageId === msg.id 
                                       ? "bg-emerald-500 text-white font-bold" 
                                       : "bg-indigo-900/60 hover:bg-indigo-800 text-indigo-100 border border-indigo-300/30 hover:text-white"
@@ -548,19 +1371,20 @@ export default function App() {
                                   )}
                                 </button>
                               )}
-
-                              {/* Display "Ver Ilustração/Obra 🖼️" button under message if image exists and wasn't loaded */}
-                              {msg.image && !msg.isImageRequested && (
-                                <button
-                                  onClick={() => handleRequestImage(msg.id)}
-                                  className="bg-[#ffd700] hover:bg-yellow-300 text-slate-900 px-3 py-1 rounded-full text-[10px] sm:text-xs font-bold transition-all shadow hover:scale-105 cursor-pointer flex items-center gap-1.5"
-                                >
-                                  <Palette size={12} />
-                                  <span>Ver Ilustração/Obra 🖼️</span>
-                                </button>
-                              )}
                             </div>
-                          )}
+
+                            {/* Display "Ver Ilustração/Obra 🖼️" button under message if image exists and wasn't loaded */}
+                            {msg.image && !msg.isImageRequested && (
+                              <button
+                                type="button"
+                                onClick={() => handleRequestImage(msg.id)}
+                                className="min-h-[34px] bg-[#ffd700] hover:bg-yellow-300 text-slate-900 px-3 py-1 rounded-full text-[11px] sm:text-xs font-bold transition-all shadow hover:scale-105 cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                              >
+                                <Palette size={12} />
+                                <span>Ver Ilustração/Obra 🖼️</span>
+                              </button>
+                            )}
+                          </div>
 
                           {/* Renders image inline under request */}
                           {msg.image && msg.isImageRequested && (
@@ -611,23 +1435,142 @@ export default function App() {
           <div ref={chatEndRef} />
         </div>
 
-        {/* Input Area */}
-        <div className="input-area flex gap-2 sm:gap-2.5 w-full">
+        {/* Audio Output Bar when Candinho is speaking */}
+        {(speakingMessageId || loadingAudioMessageId) && (
+          <div className="mb-3 px-3.5 py-2.5 rounded-2xl bg-[rgba(15,_52,_96,_0.65)] border border-[#ffd700]/35 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-xs sm:text-sm text-white font-medium">
+              <Volume2 size={16} className="text-[#ffd700] shrink-0" />
+              <span>
+                {loadingAudioMessageId
+                  ? "Candinho está preparando a voz..."
+                  : "Candinho está falando no alto-falante"}
+              </span>
+            </div>
+            <div className="flex items-center gap-3 ml-auto">
+              <label className="flex items-center gap-2 text-xs text-slate-200 whitespace-nowrap">
+                <span>Volume: {Math.round(audioVolume * 100)}%</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.1}
+                  value={audioVolume}
+                  onChange={(e) => setAudioVolume(Number(e.target.value))}
+                  className="w-20 sm:w-24 accent-[#ffd700] cursor-pointer"
+                  aria-label="Volume da saída de áudio"
+                />
+              </label>
+              <button
+                type="button"
+                onClick={stopSpeaking}
+                className="min-h-[34px] px-3 py-1 rounded-xl bg-[#e94560] hover:bg-[#d6344d] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Square size={11} fill="currentColor" />
+                <span>Parar</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Live Microphone Status Bar */}
+        {voiceState !== "idle" && (
+          <div className="mb-3 px-3.5 py-2.5 rounded-2xl bg-[#e94560]/15 border border-[#e94560]/60 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+              {voiceState === "transcribing" ? (
+                <Loader2 size={16} className="text-[#ffd700] animate-spin shrink-0" />
+              ) : (
+                <Mic size={16} className="text-[#e94560] shrink-0" />
+              )}
+              <div className="min-w-0 flex-1">
+                <p className="text-xs sm:text-sm text-white font-semibold truncate">
+                  {voiceState === "transcribing"
+                    ? "Entendendo sua voz..."
+                    : liveTranscript
+                    ? `“${liveTranscript}”`
+                    : "Ouvindo você falar... Pode falar!"}
+                </p>
+                {voiceState === "listening" && micLevel > 0 && (
+                  <div className="mt-1.5 h-1.5 w-full max-w-[180px] rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className="h-full bg-[#ffd700] transition-transform duration-100 origin-left"
+                      style={{ transform: `scaleX(${Math.max(0.08, micLevel / 100)})` }}
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+            {voiceState === "listening" && (
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => stopVoiceInput(true)}
+                  className="min-h-[34px] px-3 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  <X size={13} />
+                  <span>Cancelar</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => stopVoiceInput(false)}
+                  className="min-h-[34px] px-3 py-1 rounded-xl bg-[#e94560] hover:bg-[#d6344d] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Square size={11} fill="currentColor" />
+                  <span>Enviar voz</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Input Area with Microphone, Text Box and Send */}
+        <div className="input-area flex items-center gap-2 sm:gap-2.5 w-full">
+          <button
+            type="button"
+            onClick={handleToggleMic}
+            disabled={isProcessing || voiceState === "transcribing"}
+            aria-label={voiceState === "listening" ? "Parar gravação do microfone" : "Conversar usando o microfone"}
+            aria-pressed={voiceState === "listening"}
+            title={voiceState === "listening" ? "Parar e enviar fala" : "Falar com o Candinho pelo microfone"}
+            className={`min-w-[44px] min-h-[44px] sm:min-w-[50px] sm:min-h-[50px] rounded-full flex items-center justify-center transition-all cursor-pointer shrink-0 border-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ffd700] disabled:opacity-50 ${
+              voiceState === "listening"
+                ? "bg-[#e94560] text-white border-white/60 shadow-[0_0_16px_rgba(233,69,96,0.6)]"
+                : voiceState === "transcribing"
+                ? "bg-slate-800 text-[#ffd700] border-[#ffd700]/50"
+                : "bg-slate-800/90 hover:bg-[#ffd700] text-[#ffd700] hover:text-slate-900 border-[#ffd700]/50"
+            }`}
+          >
+            {voiceState === "transcribing" ? (
+              <Loader2 size={20} className="animate-spin" />
+            ) : voiceState === "listening" ? (
+              <Square size={17} fill="currentColor" />
+            ) : (
+              <Mic size={20} />
+            )}
+          </button>
+
           <input 
             ref={inputRef}
             type="text" 
             value={inputValue}
             onChange={(e) => setInputValue(e.target.value)}
             onKeyDown={handleKeyPress}
-            placeholder="Pergunte sobre um artista..." 
-            disabled={isProcessing}
+            placeholder={
+              voiceState === "listening"
+                ? "Ouvindo você falar..."
+                : "Pergunte ou toque no microfone..."
+            }
+            disabled={isProcessing || voiceState !== "idle"}
             autoComplete="off"
-            className="flex-1 min-w-0 p-[12px_18px] sm:p-[15px_25px] border-2 border-[#e94560] rounded-[30px] bg-[rgba(255,255,255,0.05)] text-white text-sm sm:text-base outline-none focus:border-[#ffd700] focus:bg-[rgba(255,255,255,0.1)] transition-all placeholder-slate-500 disabled:opacity-50"
+            className="flex-1 min-w-0 min-h-[44px] sm:min-h-[50px] px-4 sm:px-6 py-2.5 border-2 border-[#e94560] rounded-[30px] bg-[rgba(255,255,255,0.05)] text-white text-sm sm:text-base outline-none focus:border-[#ffd700] focus:bg-[rgba(255,255,255,0.1)] transition-all placeholder-slate-400 disabled:opacity-60"
           />
           <button 
-            onClick={() => handleSend(inputValue)}
-            disabled={!inputValue.trim() || isProcessing}
-            className="bg-[#e94560] text-white border-none px-4 sm:px-[30px] rounded-[30px] font-bold cursor-pointer hover:bg-[#d6344d] transition-colors disabled:opacity-50 flex items-center justify-center gap-1.5 select-none shrink-0 text-sm sm:text-base h-auto"
+            type="button"
+            onClick={() => {
+              unlockAudioOnGesture();
+              void handleSend(inputValue);
+            }}
+            disabled={!inputValue.trim() || isProcessing || voiceState !== "idle"}
+            className="min-h-[44px] sm:min-h-[50px] bg-[#e94560] text-white border-none px-4 sm:px-[28px] rounded-[30px] font-bold cursor-pointer hover:bg-[#d6344d] transition-colors disabled:opacity-50 flex items-center justify-center gap-1.5 select-none shrink-0 whitespace-nowrap text-sm sm:text-base focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ffd700]"
           >
             <span>Enviar</span>
             <Send size={15} />
@@ -644,8 +1587,9 @@ export default function App() {
           onClick={() => setModalImage(null)}
         >
           <button
+            type="button"
             onClick={() => setModalImage(null)}
-            className="absolute top-4 right-4 bg-slate-800/80 hover:bg-[#e94560] p-2.5 rounded-full text-white transition-all border border-slate-700"
+            className="absolute top-4 right-4 bg-slate-800/80 hover:bg-[#e94560] p-2.5 rounded-full text-white transition-all border border-slate-700 cursor-pointer"
           >
             <X size={20} />
           </button>
@@ -689,12 +1633,14 @@ export default function App() {
             </p>
             <div className="flex gap-3 justify-center">
               <button
+                type="button"
                 onClick={() => setShowResetConfirm(false)}
                 className="px-5 py-2.5 rounded-full text-white bg-slate-800/80 hover:bg-slate-700 transition-all font-semibold text-sm cursor-pointer border border-slate-700 min-w-[100px]"
               >
                 Voltar
               </button>
               <button
+                type="button"
                 onClick={confirmReset}
                 className="px-5 py-2.5 rounded-full text-white bg-[#e94560] hover:bg-[#d6344d] transition-all font-semibold text-sm cursor-pointer min-w-[100px] shadow-lg shadow-rose-950/40"
               >
@@ -716,6 +1662,7 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <button
+              type="button"
               onClick={() => setShowShareModal(false)}
               className="absolute top-4 right-4 bg-slate-800/80 hover:bg-rose-500 p-1.5 rounded-full text-white transition-all border border-slate-700 cursor-pointer"
               title="Fechar"
@@ -740,6 +1687,7 @@ export default function App() {
                 className="bg-transparent text-gray-200 text-xs flex-1 outline-none truncate select-all px-1 font-mono"
               />
               <button
+                type="button"
                 onClick={handleCopyShareLinkDirect}
                 className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all flex items-center gap-1.5 shrink-0 cursor-pointer ${
                   copiedShareLink
@@ -772,6 +1720,7 @@ export default function App() {
                 <span>WhatsApp</span>
               </a>
               <button
+                type="button"
                 onClick={() => setShowShareModal(false)}
                 className="px-5 py-2.5 rounded-full text-white bg-slate-800/80 hover:bg-slate-700 transition-all font-semibold text-xs sm:text-sm border border-slate-700 cursor-pointer"
               >
@@ -789,7 +1738,7 @@ export default function App() {
             initial={{ opacity: 0, y: 20, scale: 0.95 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 20, scale: 0.95 }}
-            className="fixed bottom-6 z-50 bg-[#16213e]/95 border border-[#ffd700]/50 text-white px-4 py-2.5 rounded-full shadow-2xl flex items-center gap-2 text-xs sm:text-sm font-medium backdrop-blur-md"
+            className="fixed bottom-6 z-50 pointer-events-none bg-[#16213e]/95 border border-[#ffd700]/50 text-white px-4 py-2.5 rounded-full shadow-2xl flex items-center gap-2 text-xs sm:text-sm font-medium backdrop-blur-md"
           >
             <CheckCheck size={16} className="text-emerald-400" />
             <span>{toastMessage}</span>

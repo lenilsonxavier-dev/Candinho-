@@ -9,14 +9,27 @@ import { BANCO_ESTADOS_BRASIL } from "./src/data/estadosBrasilCultural.js";
 const app = express();
 const PORT = 3000;
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: "15mb" }));
+app.use(express.urlencoded({ extended: true, limit: "15mb" }));
 
 // Initialize Gemini Client
 const apiKey = process.env.GEMINI_API_KEY || "";
 const ai = apiKey
   ? new GoogleGenAI({
       apiKey: apiKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    })
+  : null;
+
+// Dedicated v1beta Gemini client for speechMetadata / speechConfig (TTS)
+const ttsAi = apiKey
+  ? new GoogleGenAI({
+      apiKey: apiKey,
+      apiVersion: "v1beta",
       httpOptions: {
         headers: {
           "User-Agent": "aistudio-build",
@@ -2039,6 +2052,132 @@ app.post("/api/groq", async (req: Request, res: Response) => {
   } catch (error) {
     console.error("Erro Geral no Servidor:", error);
     return res.status(200).json({ reply: "Ops! Minhas tintas secaram um pouquinho. Pode repetir o que disse? 🎨" });
+  }
+});
+
+// --- API VOZ: TRANSCRIÇÃO DE ÁUDIO DO MICROFONE ---
+app.post("/api/voice/transcribe", async (req: Request, res: Response) => {
+  try {
+    const { audioBase64, mimeType } = req.body || {};
+    if (!audioBase64 || typeof audioBase64 !== "string") {
+      return res.status(400).json({ error: "Áudio não enviado." });
+    }
+    if (!ai && !ttsAi) {
+      return res.status(503).json({ error: "Transcrição de áudio por IA indisponível sem chave configurada." });
+    }
+
+    const cleanBase64 = audioBase64.includes(",") ? audioBase64.split(",")[1] : audioBase64;
+    const safeMime = typeof mimeType === "string" && mimeType.startsWith("audio/")
+      ? mimeType.split(";")[0]
+      : "audio/webm";
+
+    const audioPart = {
+      inlineData: {
+        mimeType: safeMime,
+        data: cleanBase64,
+      },
+    };
+    const promptPart = {
+      text: "Transcreva exatamente o que foi falado em português brasileiro. Retorne apenas o texto falado, sem aspas nem explicações.",
+    };
+
+    const attempts: Array<{ client: NonNullable<typeof ai>; model: string }> = [];
+    if (ttsAi) {
+      attempts.push({ client: ttsAi, model: "gemini-3.5-transcribe" });
+      attempts.push({ client: ttsAi, model: "gemini-4-hydrogen" });
+    }
+    if (ai) {
+      attempts.push({ client: ai, model: "gemini-3.5-transcribe" });
+      attempts.push({ client: ai, model: "gemini-4-hydrogen" });
+    }
+
+    let lastError: unknown = null;
+    for (const attempt of attempts) {
+      try {
+        const response = await attempt.client.models.generateContent({
+          model: attempt.model,
+          contents: {
+            parts: [audioPart, promptPart],
+          },
+        });
+        const transcript = (response.text || "").trim();
+        return res.status(200).json({ text: transcript });
+      } catch (err) {
+        lastError = err;
+        console.warn(`Falha na transcrição com ${attempt.model}:`, err instanceof Error ? err.message : err);
+      }
+    }
+
+    console.error("Erro em /api/voice/transcribe após tentativas:", lastError);
+    return res.status(500).json({
+      error: "Não consegui entender o áudio agora. Tente falar novamente ou digitar!",
+    });
+  } catch (error: any) {
+    console.error("Erro em /api/voice/transcribe:", error);
+    return res.status(500).json({
+      error: "Não consegui entender o áudio agora. Tente falar novamente ou digitar!",
+    });
+  }
+});
+
+// --- API VOZ: SAÍDA DE ÁUDIO (TEXT-TO-SPEECH DO CANDINHO) ---
+app.post("/api/voice/tts", async (req: Request, res: Response) => {
+  try {
+    const { text } = req.body || {};
+    if (!text || typeof text !== "string" || !text.trim()) {
+      return res.status(400).json({ error: "Texto é obrigatório para gerar áudio." });
+    }
+    if (!ttsAi) {
+      return res.status(503).json({ error: "TTS por IA indisponível; usando voz do navegador." });
+    }
+
+    // Limita tamanho para manter resposta rápida e natural
+    let cleanText = text.trim();
+    if (cleanText.length > 1600) {
+      const slice = cleanText.slice(0, 1600);
+      const lastPeriod = Math.max(slice.lastIndexOf("."), slice.lastIndexOf("!"), slice.lastIndexOf("?"));
+      cleanText = lastPeriod > 800 ? slice.slice(0, lastPeriod + 1) : slice;
+    }
+
+    const response = await ttsAi.models.generateContent({
+      model: "gemini-3.8-flash-lite-tts",
+      contents: [
+        {
+          role: "user",
+          parts: [
+            {
+              text: cleanText,
+              speechMetadata: {
+                style: "Alegre, acolhedor, expressivo e amigável em português brasileiro, como um jovem amigo artista conversando com uma criança",
+              },
+            },
+          ],
+        },
+      ],
+      config: {
+        responseModalities: ["AUDIO"],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: "Puck" },
+          },
+        },
+      },
+    });
+
+    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    if (!base64Audio) {
+      return res.status(502).json({ error: "Áudio vazio retornado pelo modelo." });
+    }
+
+    return res.status(200).json({
+      audioBase64: base64Audio,
+      mimeType: "audio/wav",
+    });
+  } catch (error) {
+    console.error("Erro em /api/voice/tts:", error);
+    return res.status(500).json({
+      error: "Erro ao gerar áudio no servidor.",
+    });
   }
 });
 
