@@ -95,16 +95,20 @@ export function escolherVozPortugues(voices: SpeechSynthesisVoice[]): SpeechSynt
   const ptBrVoices = voices.filter((v) => v.lang.toLowerCase().replace("_", "-") === "pt-br");
   if (ptBrVoices.length > 0) {
     const malePreferred = ptBrVoices.find((v) =>
-      /daniel|antonio|antônio|ricardo|felipe|rafael|tiago|thiago|lucas|joao|joão|male|masculin/i.test(v.name)
+      /\b(daniel|antonio|antônio|ricardo|felipe|rafael|tiago|thiago|lucas|joao|joão|paulo|bruno|gabriel|pedro|male|masculin)\b/i.test(
+        v.name
+      )
     );
     if (malePreferred) return malePreferred;
 
-    const nonFemaleNatural = ptBrVoices.find(
+    // Evita selecionar vozes sabidamente femininas (como Google português do Brasil / Luciana / Francisca / Maria)
+    const nonFemale = ptBrVoices.find(
       (v) =>
-        /google|natural|neural/i.test(v.name) &&
-        !/luciana|francisca|maria|thalita|vitoria|vitória|fernanda|heloisa|leticia|female/i.test(v.name)
+        !/google portugu|luciana|francisca|maria|thalita|vitoria|vitória|fernanda|heloisa|leticia|ana|female/i.test(
+          v.name
+        )
     );
-    return nonFemaleNatural || ptBrVoices[0];
+    return nonFemale || ptBrVoices[0];
   }
 
   const anyPt = voices.filter((v) => v.lang.toLowerCase().startsWith("pt"));

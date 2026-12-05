@@ -108,8 +108,12 @@ export default function App() {
   const autoSpeakRef = useRef(autoSpeak);
   const audioVolumeRef = useRef(audioVolume);
   const audioCacheRef = useRef<Map<string, string>>(new Map());
+  const audioBase64CacheRef = useRef<Map<string, string>>(new Map());
   const currentAudioRef = useRef<HTMLAudioElement | null>(null);
   const playerAudioRef = useRef<HTMLAudioElement | null>(null);
+  const playbackAudioCtxRef = useRef<AudioContext | null>(null);
+  const playbackGainRef = useRef<GainNode | null>(null);
+  const playbackSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const ttsAbortRef = useRef<AbortController | null>(null);
   const speechSessionRef = useRef<number>(0);
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
@@ -141,6 +145,9 @@ export default function App() {
     }
     if (playerAudioRef.current) {
       playerAudioRef.current.volume = audioVolume;
+    }
+    if (playbackGainRef.current) {
+      playbackGainRef.current.gain.value = audioVolume;
     }
   }, [audioVolume]);
 
@@ -201,9 +208,29 @@ export default function App() {
     }
   }, []);
 
-  // Desbloqueia o elemento de áudio e a síntese do navegador sincronamente no clique do usuário
+  // Desbloqueia Web Audio API, HTMLAudioElement e síntese do navegador sincronamente no clique
   const unlockAudioOnGesture = useCallback(() => {
     if (typeof window === "undefined") return;
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        if (!playbackAudioCtxRef.current || playbackAudioCtxRef.current.state === "closed") {
+          const ctx = new AudioCtx();
+          const gain = ctx.createGain();
+          gain.gain.value = audioVolumeRef.current;
+          gain.connect(ctx.destination);
+          playbackAudioCtxRef.current = ctx;
+          playbackGainRef.current = gain;
+        }
+        if (playbackAudioCtxRef.current.state === "suspended") {
+          void playbackAudioCtxRef.current.resume().catch(() => {});
+        }
+      }
+    } catch {
+      // ignore
+    }
     const SILENT_WAV =
       "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
     try {
@@ -213,7 +240,6 @@ export default function App() {
         playerAudioRef.current = audio;
       }
       const audio = playerAudioRef.current;
-      // WAV silencioso mínimo (1 sample) para liberar reprodução após fetch assíncrono
       if (!audio.src || audio.paused) {
         audio.src = SILENT_WAV;
         audio.volume = 0;
@@ -251,6 +277,16 @@ export default function App() {
     if (ttsAbortRef.current) {
       ttsAbortRef.current.abort();
       ttsAbortRef.current = null;
+    }
+    if (playbackSourceRef.current) {
+      try {
+        playbackSourceRef.current.onended = null;
+        playbackSourceRef.current.stop();
+        playbackSourceRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      playbackSourceRef.current = null;
     }
     if (currentAudioRef.current) {
       currentAudioRef.current.onended = null;
@@ -400,6 +436,65 @@ export default function App() {
     []
   );
 
+  const playBase64Wav = useCallback(
+    async (messageId: string, audioBase64: string, mimeType: string, sessionId: number) => {
+      if (speechSessionRef.current !== sessionId) return false;
+
+      const byteChars = atob(audioBase64);
+      const byteArray = new Uint8Array(byteChars.length);
+      for (let i = 0; i < byteChars.length; i++) {
+        byteArray[i] = byteChars.charCodeAt(i);
+      }
+
+      // Caminho principal: Web Audio API (desbloqueado no gesto do usuário, funciona após fetch longo e em iframes)
+      const ctx = playbackAudioCtxRef.current;
+      const gain = playbackGainRef.current;
+      if (ctx && gain && ctx.state !== "closed") {
+        try {
+          if (ctx.state === "suspended") {
+            await ctx.resume();
+          }
+          const copyBuf = byteArray.slice().buffer;
+          const decoded = await ctx.decodeAudioData(copyBuf);
+          if (speechSessionRef.current !== sessionId) return false;
+
+          const source = ctx.createBufferSource();
+          source.buffer = decoded;
+          gain.gain.value = audioVolumeRef.current;
+          source.connect(gain);
+          playbackSourceRef.current = source;
+
+          return await new Promise<boolean>((resolve) => {
+            source.onended = () => {
+              if (playbackSourceRef.current === source) {
+                playbackSourceRef.current = null;
+              }
+              if (speechSessionRef.current === sessionId) {
+                setSpeakingMessageId(null);
+              }
+              resolve(true);
+            };
+            setLoadingAudioMessageId(null);
+            setSpeakingMessageId(messageId);
+            source.start(0);
+          });
+        } catch (err) {
+          console.warn("Web Audio falhou, tentando HTMLAudioElement:", err);
+        }
+      }
+
+      // Fallback secundário: HTMLAudioElement via Blob URL
+      let blobUrl = audioCacheRef.current.get(messageId);
+      if (!blobUrl) {
+        const wavBlob = new Blob([byteArray], { type: mimeType || "audio/wav" });
+        blobUrl = URL.createObjectURL(wavBlob);
+        audioCacheRef.current.set(messageId, blobUrl);
+      }
+      return await playCachedAudioUrl(messageId, blobUrl, sessionId);
+    },
+    [playCachedAudioUrl]
+  );
+
   const speakMessage = useCallback(
     async (messageId: string, rawText: string) => {
       const cleanText = limparTextoParaFala(rawText);
@@ -407,10 +502,11 @@ export default function App() {
 
       stopSpeaking();
       const sessionId = speechSessionRef.current;
+      const textCacheKey = cleanText.toLowerCase();
 
-      const cachedUrl = audioCacheRef.current.get(messageId);
-      if (cachedUrl) {
-        const played = await playCachedAudioUrl(messageId, cachedUrl, sessionId);
+      const cachedBase64 = audioBase64CacheRef.current.get(textCacheKey);
+      if (cachedBase64) {
+        const played = await playBase64Wav(messageId, cachedBase64, "audio/wav", sessionId);
         if (!played && speechSessionRef.current === sessionId) {
           speakWithBrowserSynthesis(messageId, cleanText, sessionId);
         }
@@ -441,18 +537,20 @@ export default function App() {
           if (res.ok) {
             const data = await res.json();
             if (data.audioBase64) {
-              const byteChars = atob(data.audioBase64);
-              const byteArray = new Uint8Array(byteChars.length);
-              for (let i = 0; i < byteChars.length; i++) {
-                byteArray[i] = byteChars.charCodeAt(i);
-              }
-              const wavBlob = new Blob([byteArray], { type: data.mimeType || "audio/wav" });
-              const blobUrl = URL.createObjectURL(wavBlob);
-              audioCacheRef.current.set(messageId, blobUrl);
-
-              const played = await playCachedAudioUrl(messageId, blobUrl, sessionId);
+              audioBase64CacheRef.current.set(textCacheKey, data.audioBase64);
+              const played = await playBase64Wav(
+                messageId,
+                data.audioBase64,
+                data.mimeType || "audio/wav",
+                sessionId
+              );
               if (played || speechSessionRef.current !== sessionId) return;
             }
+          } else if (res.status === 429) {
+            setToastMessage(
+              "Limite gratuito diário da voz infantil atingido. Usando voz alternativa do navegador. 🔊"
+            );
+            setTimeout(() => setToastMessage(null), 4000);
           }
         } catch (err) {
           if (timeoutId) clearTimeout(timeoutId);
@@ -472,7 +570,7 @@ export default function App() {
         }
       }
     },
-    [playCachedAudioUrl, speakWithBrowserSynthesis, stopSpeaking]
+    [playBase64Wav, speakWithBrowserSynthesis, stopSpeaking]
   );
 
   const cleanupMicResources = useCallback(() => {
@@ -1442,8 +1540,8 @@ export default function App() {
               <Volume2 size={16} className="text-[#ffd700] shrink-0" />
               <span>
                 {loadingAudioMessageId
-                  ? "Candinho está preparando a voz..."
-                  : "Candinho está falando no alto-falante"}
+                  ? "Preparando voz infantil do Candinho..."
+                  : "Candinho falando (voz infantil masculina)"}
               </span>
             </div>
             <div className="flex items-center gap-3 ml-auto">

@@ -1,16 +1,65 @@
 /**
+ * Estima a frequência fundamental mediana (F0 em Hz) de amostras PCM 16-bit mono
+ * usando YIN simplificado em trechos vozeados.
+ */
+function estimarF0Mediano(samples: Int16Array, sampleRate: number): number {
+  const win = Math.max(256, Math.round(sampleRate * 0.036));
+  const half = Math.floor(win / 2);
+  const minTau = Math.max(2, Math.floor(sampleRate / 420));
+  const maxTau = Math.min(half - 1, Math.floor(sampleRate / 75));
+  if (maxTau <= minTau || samples.length < win) return 0;
+
+  const step = Math.max(half, Math.floor(samples.length / 45));
+  const f0s: number[] = [];
+
+  for (let start = 0; start + win < samples.length; start += step) {
+    let energy = 0;
+    for (let i = 0; i < win; i++) {
+      const s = samples[start + i] / 32768;
+      energy += s * s;
+    }
+    if (Math.sqrt(energy / win) < 0.03) continue;
+
+    const d = new Float32Array(maxTau + 1);
+    let runningSum = 0;
+    let bestTau = -1;
+
+    for (let tau = 1; tau <= maxTau; tau++) {
+      let sum = 0;
+      for (let j = 0; j < half; j += 2) {
+        const diff = (samples[start + j] - samples[start + j + tau]) / 32768;
+        sum += diff * diff;
+      }
+      d[tau] = sum;
+      runningSum += sum;
+      const cmnd = runningSum > 0 ? (d[tau] * tau) / runningSum : 1;
+      if (tau >= minTau && cmnd < 0.16) {
+        bestTau = tau;
+        break;
+      }
+    }
+
+    if (bestTau > 0) {
+      f0s.push(sampleRate / bestTau);
+    }
+  }
+
+  if (f0s.length === 0) return 0;
+  f0s.sort((a, b) => a - b);
+  return f0s[Math.floor(f0s.length / 2)];
+}
+
+/**
  * Ajusta um arquivo WAV (PCM 16-bit mono) para soar como uma voz infantil masculina
- * (~9 anos) preservando a velocidade natural da fala usando WSOLA + reamostragem.
+ * (~9 anos, ~225–245 Hz) preservando a velocidade natural da fala usando WSOLA + reamostragem.
  *
- * Ao esticar no tempo pelo fator `pitchFactor` com preservação de fase (WSOLA)
- * e reamostrar de volta à duração original, tanto a frequência fundamental quanto
- * os formantes sobem suavemente (~+3.7 semitons), mantendo a fala nítida e natural.
+ * Se o áudio retornado pelo modelo já estiver na faixa natural de menino (>= 200 Hz),
+ * retorna o WAV original sem alterações para preservar máxima naturalidade.
  */
 export function transformarWavParaVozMenino(
   wavBuffer: Buffer,
-  pitchFactor = 1.24
+  targetBoyHz = 232
 ): Buffer {
-  // Valida cabeçalho RIFF/WAVE PCM 16-bit mono mínimo
   if (
     wavBuffer.length < 44 ||
     wavBuffer.toString("ascii", 0, 4) !== "RIFF" ||
@@ -19,7 +68,6 @@ export function transformarWavParaVozMenino(
     return wavBuffer;
   }
 
-  // Localiza o chunk "fmt " e o chunk "data" com segurança
   let offset = 12;
   let audioFormat = 1;
   let numChannels = 1;
@@ -63,16 +111,24 @@ export function transformarWavParaVozMenino(
     input[i] = wavBuffer.readInt16LE(dataOffset + i * 2);
   }
 
-  // Passo 1: Time-stretch WSOLA pelo fator pitchFactor (mantém timbre sem acelerar)
+  // Verifica o pitch atual para não super-agudizar se já estiver em timbre infantil
+  const currentF0 = estimarF0Mediano(input, sampleRate);
+  if (currentF0 >= 200) {
+    return wavBuffer;
+  }
+
+  const rawFactor = currentF0 > 80 ? targetBoyHz / currentF0 : 1.32;
+  const pitchFactor = Math.max(1.08, Math.min(1.48, rawFactor));
+
+  // Passo 1: Time-stretch WSOLA pelo fator pitchFactor
   const stretchedLen = Math.round(numSamples * pitchFactor);
   const stretched = new Float32Array(stretchedLen);
 
-  const winSize = Math.max(480, Math.round(sampleRate * 0.036)); // ~36ms
-  const overlap = Math.round(winSize * 0.25); // ~9ms
+  const winSize = Math.max(480, Math.round(sampleRate * 0.036));
+  const overlap = Math.round(winSize * 0.25);
   const synHop = winSize - overlap;
-  const searchRadius = Math.round(sampleRate * 0.012); // ±12ms
+  const searchRadius = Math.round(sampleRate * 0.012);
 
-  // Copia o primeiro bloco diretamente
   const firstLen = Math.min(winSize, numSamples, stretchedLen);
   for (let i = 0; i < firstLen; i++) {
     stretched[i] = input[i];
@@ -85,14 +141,12 @@ export function transformarWavParaVozMenino(
     const targetInPos = Math.round(outPos / pitchFactor);
     const naturalInPos = prevInEnd - overlap;
 
-    // Busca melhor alinhamento de fase próximo à posição alvo
     const minCand = Math.max(0, targetInPos - searchRadius);
     const maxCand = Math.min(numSamples - winSize - 1, targetInPos + searchRadius);
 
     let bestInPos = Math.max(0, Math.min(numSamples - winSize - 1, naturalInPos));
     if (maxCand >= minCand) {
       let bestSad = Infinity;
-      // Passo de 2 amostras na busca acelera ~2x mantendo precisão de fase
       for (let cand = minCand; cand <= maxCand; cand += 2) {
         let sad = 0;
         for (let j = 0; j < overlap; j += 2) {
@@ -107,14 +161,12 @@ export function transformarWavParaVozMenino(
       }
     }
 
-    // Crossfade linear (Hann suave) na região de sobreposição
     for (let j = 0; j < overlap; j++) {
       const alpha = 0.5 * (1 - Math.cos((Math.PI * j) / overlap));
       stretched[outPos + j] =
         stretched[outPos + j] * (1 - alpha) + input[bestInPos + j] * alpha;
     }
 
-    // Copia restante do bloco
     for (let j = overlap; j < winSize; j++) {
       stretched[outPos + j] = input[bestInPos + j];
     }
@@ -123,15 +175,15 @@ export function transformarWavParaVozMenino(
     outPos += synHop;
   }
 
-  // Passo 2: Reamostra de stretchedLen de volta para numSamples (sobe pitch + formantes mantendo duração 1.0x)
+  // Passo 2: Reamostra de volta para duração 1.0x
   const outputWav = Buffer.alloc(44 + numSamples * 2);
   outputWav.write("RIFF", 0, 4, "ascii");
   outputWav.writeUInt32LE(36 + numSamples * 2, 4);
   outputWav.write("WAVE", 8, 4, "ascii");
   outputWav.write("fmt ", 12, 4, "ascii");
   outputWav.writeUInt32LE(16, 16);
-  outputWav.writeUInt16LE(1, 20); // PCM
-  outputWav.writeUInt16LE(1, 22); // Mono
+  outputWav.writeUInt16LE(1, 20);
+  outputWav.writeUInt16LE(1, 22);
   outputWav.writeUInt32LE(sampleRate, 24);
   outputWav.writeUInt32LE(sampleRate * 2, 28);
   outputWav.writeUInt16LE(2, 32);
