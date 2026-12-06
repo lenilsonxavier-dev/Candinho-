@@ -130,3 +130,110 @@ export function blobToBase64(blob: Blob): Promise<string> {
     reader.readAsDataURL(blob);
   });
 }
+
+/**
+ * Detecta se o site está rodando dentro de um WebView (ex.: WebIntoApp, APK wrapper)
+ * ou dentro de um iframe, onde a Web Speech API (SpeechRecognition) costuma falhar
+ * silenciosamente mesmo após a permissão do microfone ser concedida.
+ */
+export function isEmbeddedWebViewOrIframe(): boolean {
+  if (typeof window === "undefined" || typeof navigator === "undefined") return false;
+
+  try {
+    if (window.self !== window.top) return true;
+  } catch {
+    return true;
+  }
+
+  const ua = navigator.userAgent || "";
+  const isAndroidWebView =
+    /\bwv\b/i.test(ua) ||
+    /\bWebView\b/i.test(ua) ||
+    (/Android/i.test(ua) && /Version\/[\d.]+/i.test(ua) && !/SamsungBrowser/i.test(ua));
+  const isIosWebView =
+    /(iPhone|iPod|iPad)/i.test(ua) && /AppleWebKit/i.test(ua) && !/Safari/i.test(ua);
+
+  const win = window as unknown as Record<string, unknown>;
+  const hasNativeBridge = Boolean(
+    win.ReactNativeWebView ||
+      win.Android ||
+      win.AndroidBridge ||
+      win.flutter_inappwebview ||
+      (typeof document !== "undefined" && document.referrer.startsWith("android-app://"))
+  );
+
+  return isAndroidWebView || isIosWebView || hasNativeBridge;
+}
+
+/**
+ * Converte amostras Float32 PCM capturadas pela Web Audio API em um Blob WAV 16-bit mono (16 kHz),
+ * garantindo gravação compatível mesmo em WebViews onde o MediaRecorder não emite dados.
+ */
+export function encodeWavPcm16(
+  chunks: Float32Array[],
+  sourceSampleRate: number,
+  targetSampleRate = 16000
+): Blob {
+  let totalLength = 0;
+  for (const chunk of chunks) {
+    totalLength += chunk.length;
+  }
+
+  const merged = new Float32Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+
+  const ratio = sourceSampleRate > 0 ? sourceSampleRate / targetSampleRate : 1;
+  const outputLength = Math.max(1, Math.floor(merged.length / ratio));
+  const downsampled = new Float32Array(outputLength);
+
+  if (ratio <= 1.01) {
+    downsampled.set(merged.subarray(0, outputLength));
+  } else {
+    for (let i = 0; i < outputLength; i++) {
+      const pos = i * ratio;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const s0 = merged[idx] ?? 0;
+      const s1 = merged[Math.min(idx + 1, merged.length - 1)] ?? s0;
+      downsampled[i] = s0 + (s1 - s0) * frac;
+    }
+  }
+
+  const dataLength = downsampled.length * 2;
+  const buffer = new ArrayBuffer(44 + dataLength);
+  const view = new DataView(buffer);
+
+  const writeStr = (pos: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(pos + i, str.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataLength, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true); // PCM
+  view.setUint16(20, 1, true); // Linear PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, targetSampleRate, true);
+  view.setUint32(28, targetSampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, dataLength, true);
+
+  let writePos = 44;
+  for (let i = 0; i < downsampled.length; i++) {
+    const sample = Math.max(-1, Math.min(1, downsampled[i]));
+    view.setInt16(writePos, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+    writePos += 2;
+  }
+
+  return new Blob([buffer], { type: "audio/wav" });
+}
+

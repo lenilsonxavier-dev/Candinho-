@@ -1,6 +1,5 @@
 import { GoogleGenAI } from "@google/genai";
 import { EdgeTTS, Constants } from "@andresaya/edge-tts";
-import { transformarWavParaVozMenino } from "../../src/utils/boyVoiceProcessor.js";
 
 const apiKey = process.env.GEMINI_API_KEY || "";
 const ttsAi = apiKey
@@ -46,12 +45,12 @@ export default async function handler(req: any, res: any) {
       return res.status(200).json(cached);
     }
 
-    // 1. Alternativa 100% gratuita e ilimitada: Edge Neural TTS (voz masculina juvenil alegre e ágil)
+    // 1. Alternativa 100% gratuita e ilimitada: Edge Neural TTS (voz masculina natural, sem efeito metálico, mais rápida)
     try {
       const edgeTts = new EdgeTTS();
       await edgeTts.synthesize(cleanText, "pt-BR-AntonioNeural", {
         rate: "+22%",
-        pitch: "+78Hz",
+        pitch: "+0Hz",
         outputFormat: Constants.OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
       });
       const mp3Buffer = edgeTts.toBuffer();
@@ -76,8 +75,8 @@ export default async function handler(req: any, res: any) {
 
     // 2. Fallback opcional via Gemini TTS
     if (ttsAi) {
-      const boyVoiceStyle =
-        "Voz alegre, animada, rápida e cheia de entusiasmo de menino brasileiro de 9 anos falando português do Brasil com muita alegria";
+      const maleVoiceStyle =
+        "Voz masculina natural, grave, alegre e expressiva falando português do Brasil em ritmo um pouco mais rápido";
 
       const attempts: Array<{
         model: string;
@@ -89,7 +88,7 @@ export default async function handler(req: any, res: any) {
             responseModalities: ["AUDIO"],
             speechConfig: {
               voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: "Puck" },
+                prebuiltVoiceConfig: { voiceName: "Charon" },
               },
             },
           },
@@ -100,7 +99,7 @@ export default async function handler(req: any, res: any) {
             responseModalities: ["AUDIO"],
             speechConfig: {
               voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: "Puck" },
+                prebuiltVoiceConfig: { voiceName: "Charon" },
               },
             },
           },
@@ -118,7 +117,7 @@ export default async function handler(req: any, res: any) {
                   {
                     text: cleanText,
                     speechMetadata: {
-                      style: boyVoiceStyle,
+                      style: maleVoiceStyle,
                     },
                   } as any,
                 ],
@@ -129,10 +128,8 @@ export default async function handler(req: any, res: any) {
 
           const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
           if (base64Audio) {
-            const rawWav = Buffer.from(base64Audio, "base64");
-            const boyWav = transformarWavParaVozMenino(rawWav);
             const payload = {
-              audioBase64: boyWav.toString("base64"),
+              audioBase64: base64Audio,
               mimeType: "audio/wav",
             };
             if (ttsAudioCache.size >= TTS_CACHE_MAX) {

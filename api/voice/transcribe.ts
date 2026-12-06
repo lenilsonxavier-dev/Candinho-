@@ -39,10 +39,17 @@ export default async function handler(req: any, res: any) {
     }
 
     const cleanBase64 = audioBase64.includes(",") ? audioBase64.split(",")[1] : audioBase64;
-    const safeMime =
-      typeof mimeType === "string" && mimeType.startsWith("audio/")
-        ? mimeType.split(";")[0]
-        : "audio/webm";
+    const rawMime = typeof mimeType === "string" ? mimeType.split(";")[0].trim().toLowerCase() : "";
+    let safeMime = "audio/webm";
+    if (rawMime === "audio/x-wav" || rawMime === "audio/wave") {
+      safeMime = "audio/wav";
+    } else if (rawMime === "audio/x-m4a" || rawMime === "audio/m4a") {
+      safeMime = "audio/mp4";
+    } else if (rawMime === "video/webm") {
+      safeMime = "audio/webm";
+    } else if (rawMime.startsWith("audio/")) {
+      safeMime = rawMime;
+    }
 
     const audioPart = {
       inlineData: {
