@@ -2,6 +2,7 @@ import express, { Request, Response } from "express";
 import path from "path";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
+import { EdgeTTS, Constants } from "@andresaya/edge-tts";
 import { bibliotecaCultural } from "./src/data/bibliotecaCultural.js";
 import { resolverMensagemLocalmente, sugerirTemasAlternativos, extrairNome, normalizarTexto } from "./src/utils/conversationalEngine.js";
 import { BANCO_ESTADOS_BRASIL } from "./src/data/estadosBrasilCultural.js";
@@ -2121,19 +2122,16 @@ app.post("/api/voice/transcribe", async (req: Request, res: Response) => {
   }
 });
 
-// --- CACHE EM MEMÓRIA PARA ÁUDIO DO CANDINHO (ECONOMIZA COTA DA API) ---
-const ttsAudioCache = new Map<string, string>();
+// --- CACHE EM MEMÓRIA PARA ÁUDIO DO CANDINHO ---
+const ttsAudioCache = new Map<string, { audioBase64: string; mimeType: string }>();
 const TTS_CACHE_MAX = 150;
 
-// --- API VOZ: SAÍDA DE ÁUDIO (VOZ INFANTIL MASCULINA DO CANDINHO) ---
+// --- API VOZ: SAÍDA DE ÁUDIO GRATUITA E ILIMITADA (NEURAL ONLINE + FALLBACK) ---
 app.post("/api/voice/tts", async (req: Request, res: Response) => {
   try {
     const { text } = req.body || {};
     if (!text || typeof text !== "string" || !text.trim()) {
       return res.status(400).json({ error: "Texto é obrigatório para gerar áudio." });
-    }
-    if (!ttsAi) {
-      return res.status(503).json({ error: "TTS por IA indisponível; usando voz do navegador." });
     }
 
     // Limita tamanho para manter resposta rápida e natural
@@ -2145,105 +2143,117 @@ app.post("/api/voice/tts", async (req: Request, res: Response) => {
     }
 
     const cacheKey = cleanText.toLowerCase();
-    const cachedBase64 = ttsAudioCache.get(cacheKey);
-    if (cachedBase64) {
-      return res.status(200).json({
-        audioBase64: cachedBase64,
-        mimeType: "audio/wav",
-      });
+    const cached = ttsAudioCache.get(cacheKey);
+    if (cached) {
+      return res.status(200).json(cached);
     }
 
-    const boyVoiceStyle =
-      "Voz infantil masculina autêntica de um menino brasileiro de 9 anos, alegre, animada e curiosa, falando português do Brasil";
+    // 1. Alternativa 100% gratuita e ilimitada: Edge Neural TTS (voz masculina juvenil alegre e ágil)
+    try {
+      const edgeTts = new EdgeTTS();
+      await edgeTts.synthesize(cleanText, "pt-BR-AntonioNeural", {
+        rate: "+22%",
+        pitch: "+78Hz",
+        outputFormat: Constants.OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
+      });
+      const mp3Buffer = edgeTts.toBuffer();
+      if (mp3Buffer && mp3Buffer.length > 0) {
+        const payload = {
+          audioBase64: mp3Buffer.toString("base64"),
+          mimeType: "audio/mpeg",
+        };
+        if (ttsAudioCache.size >= TTS_CACHE_MAX) {
+          const firstKey = ttsAudioCache.keys().next().value;
+          if (firstKey) ttsAudioCache.delete(firstKey);
+        }
+        ttsAudioCache.set(cacheKey, payload);
+        return res.status(200).json(payload);
+      }
+    } catch (edgeErr) {
+      console.warn(
+        "Edge Neural TTS indisponível no momento, tentando fallback:",
+        edgeErr instanceof Error ? edgeErr.message : edgeErr
+      );
+    }
 
-    const attempts: Array<{
-      name: string;
-      model: string;
-      config: Record<string, unknown>;
-    }> = [
-      {
-        name: "flash-tts-Puck",
-        model: "gemini-3.8-flash-tts",
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: "Puck" },
+    // 2. Fallback opcional via Gemini TTS (caso configurado e dentro da cota)
+    if (ttsAi) {
+      const boyVoiceStyle =
+        "Voz alegre, animada, rápida e cheia de entusiasmo de menino brasileiro de 9 anos falando português do Brasil com muita alegria";
+
+      const attempts: Array<{
+        name: string;
+        model: string;
+        config: Record<string, unknown>;
+      }> = [
+        {
+          name: "flash-tts-Puck",
+          model: "gemini-3.8-flash-tts",
+          config: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: "Puck" },
+              },
             },
           },
         },
-      },
-      {
-        name: "flash-lite-tts-Puck",
-        model: "gemini-3.8-flash-lite-tts",
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: "Puck" },
+        {
+          name: "flash-lite-tts-Puck",
+          model: "gemini-3.8-flash-lite-tts",
+          config: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: "Puck" },
+              },
             },
           },
         },
-      },
-    ];
+      ];
 
-    let lastError: unknown = null;
-    let isQuotaError = false;
-    for (const attempt of attempts) {
-      try {
-        const response = await ttsAi.models.generateContent({
-          model: attempt.model,
-          contents: [
-            {
-              role: "user",
-              parts: [
-                {
-                  text: cleanText,
-                  speechMetadata: {
-                    style: boyVoiceStyle,
-                  },
-                } as any,
-              ],
-            },
-          ],
-          config: attempt.config as any,
-        });
-
-        const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-        if (base64Audio) {
-          const rawWav = Buffer.from(base64Audio, "base64");
-          const boyWav = transformarWavParaVozMenino(rawWav);
-          const finalBase64 = boyWav.toString("base64");
-
-          if (ttsAudioCache.size >= TTS_CACHE_MAX) {
-            const firstKey = ttsAudioCache.keys().next().value;
-            if (firstKey) ttsAudioCache.delete(firstKey);
-          }
-          ttsAudioCache.set(cacheKey, finalBase64);
-
-          return res.status(200).json({
-            audioBase64: finalBase64,
-            mimeType: "audio/wav",
+      for (const attempt of attempts) {
+        try {
+          const response = await ttsAi.models.generateContent({
+            model: attempt.model,
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  {
+                    text: cleanText,
+                    speechMetadata: {
+                      style: boyVoiceStyle,
+                    },
+                  } as any,
+                ],
+              },
+            ],
+            config: attempt.config as any,
           });
+
+          const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+          if (base64Audio) {
+            const rawWav = Buffer.from(base64Audio, "base64");
+            const boyWav = transformarWavParaVozMenino(rawWav);
+            const payload = {
+              audioBase64: boyWav.toString("base64"),
+              mimeType: "audio/wav",
+            };
+            if (ttsAudioCache.size >= TTS_CACHE_MAX) {
+              const firstKey = ttsAudioCache.keys().next().value;
+              if (firstKey) ttsAudioCache.delete(firstKey);
+            }
+            ttsAudioCache.set(cacheKey, payload);
+            return res.status(200).json(payload);
+          }
+        } catch (err) {
+          console.warn(`TTS fallback (${attempt.name}):`, err instanceof Error ? err.message : err);
         }
-      } catch (err) {
-        lastError = err;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")) {
-          isQuotaError = true;
-        }
-        console.warn(`TTS fallback (${attempt.name}):`, msg);
       }
     }
 
-    if (isQuotaError) {
-      return res.status(429).json({
-        error: "Cota gratuita diária da voz infantil atingida no momento. Para uso contínuo, selecione uma chave com faturamento em Settings > Secrets.",
-      });
-    }
-
-    console.error("Erro em /api/voice/tts após tentativas:", lastError);
-    return res.status(502).json({ error: "Não foi possível gerar a voz do Candinho agora." });
+    return res.status(503).json({ error: "Serviço de áudio online temporariamente indisponível; usando voz do navegador." });
   } catch (error) {
     console.error("Erro em /api/voice/tts:", error);
     return res.status(500).json({

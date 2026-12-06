@@ -108,7 +108,7 @@ export default function App() {
   const autoSpeakRef = useRef(autoSpeak);
   const audioVolumeRef = useRef(audioVolume);
   const audioCacheRef = useRef<Map<string, string>>(new Map());
-  const audioBase64CacheRef = useRef<Map<string, string>>(new Map());
+  const audioBase64CacheRef = useRef<Map<string, { data: string; mimeType: string }>>(new Map());
   const currentAudioRef = useRef<HTMLAudioElement | null>(null);
   const playerAudioRef = useRef<HTMLAudioElement | null>(null);
   const playbackAudioCtxRef = useRef<AudioContext | null>(null);
@@ -348,8 +348,8 @@ export default function App() {
           const utterance = new SpeechSynthesisUtterance(chunks[index]);
           utterance.lang = "pt-BR";
           if (ptVoice) utterance.voice = ptVoice;
-          utterance.rate = 1.02;
-          utterance.pitch = 1.32;
+          utterance.rate = 1.18;
+          utterance.pitch = 1.36;
           utterance.volume = audioVolumeRef.current;
 
           utterance.onend = () => {
@@ -504,9 +504,14 @@ export default function App() {
       const sessionId = speechSessionRef.current;
       const textCacheKey = cleanText.toLowerCase();
 
-      const cachedBase64 = audioBase64CacheRef.current.get(textCacheKey);
-      if (cachedBase64) {
-        const played = await playBase64Wav(messageId, cachedBase64, "audio/wav", sessionId);
+      const cachedAudio = audioBase64CacheRef.current.get(textCacheKey);
+      if (cachedAudio) {
+        const played = await playBase64Wav(
+          messageId,
+          cachedAudio.data,
+          cachedAudio.mimeType,
+          sessionId
+        );
         if (!played && speechSessionRef.current === sessionId) {
           speakWithBrowserSynthesis(messageId, cleanText, sessionId);
         }
@@ -537,20 +542,19 @@ export default function App() {
           if (res.ok) {
             const data = await res.json();
             if (data.audioBase64) {
-              audioBase64CacheRef.current.set(textCacheKey, data.audioBase64);
+              const mime = data.mimeType || "audio/mpeg";
+              audioBase64CacheRef.current.set(textCacheKey, {
+                data: data.audioBase64,
+                mimeType: mime
+              });
               const played = await playBase64Wav(
                 messageId,
                 data.audioBase64,
-                data.mimeType || "audio/wav",
+                mime,
                 sessionId
               );
               if (played || speechSessionRef.current !== sessionId) return;
             }
-          } else if (res.status === 429) {
-            setToastMessage(
-              "Limite gratuito diário da voz infantil atingido. Usando voz alternativa do navegador. 🔊"
-            );
-            setTimeout(() => setToastMessage(null), 4000);
           }
         } catch (err) {
           if (timeoutId) clearTimeout(timeoutId);
@@ -1540,8 +1544,8 @@ export default function App() {
               <Volume2 size={16} className="text-[#ffd700] shrink-0" />
               <span>
                 {loadingAudioMessageId
-                  ? "Preparando voz infantil do Candinho..."
-                  : "Candinho falando (voz infantil masculina)"}
+                  ? "Candinho está preparando a voz..."
+                  : "Candinho está falando no alto-falante"}
               </span>
             </div>
             <div className="flex items-center gap-3 ml-auto">
