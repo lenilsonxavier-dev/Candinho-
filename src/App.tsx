@@ -19,6 +19,8 @@ import { motion, AnimatePresence } from "motion/react";
 import { bibliotecaCultural } from "./data/bibliotecaCultural";
 import { resolverMensagemLocalmente, extrairNome } from "./utils/conversationalEngine";
 import Typewriter from "./components/Typewriter";
+import { PWAInstallButton } from "./components/PWAInstallButton";
+import { OfflineIndicator } from "./components/OfflineIndicator";
 import {
   SpeechRecognitionLike,
   getSpeechRecognitionConstructor,
@@ -1718,6 +1720,7 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <PWAInstallButton />
             <button
               type="button"
               onClick={toggleAutoSpeak}
@@ -2273,6 +2276,9 @@ export default function App() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Offline Indicator */}
+      <OfflineIndicator />
 
       {/* Footer */}
       <footer className="text-center text-[0.72rem] text-slate-500 mt-4 flex items-center justify-center gap-1 select-none">
