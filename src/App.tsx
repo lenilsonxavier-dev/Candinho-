@@ -26,6 +26,9 @@ import {
   escolherVozPortugues,
   blobToBase64,
   isEmbeddedWebViewOrIframe,
+  isNativeWebView,
+  isInIframe,
+  canUseServerVoiceTranscription,
   encodeWavPcm16
 } from "./utils/speechUtils";
 
@@ -100,9 +103,10 @@ export default function App() {
   });
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [loadingAudioMessageId, setLoadingAudioMessageId] = useState<string | null>(null);
-  const [voiceState, setVoiceState] = useState<"idle" | "listening" | "transcribing">("idle");
+  const [voiceState, setVoiceState] = useState<"idle" | "requesting" | "listening" | "transcribing">("idle");
   const [liveTranscript, setLiveTranscript] = useState<string>("");
   const [micLevel, setMicLevel] = useState<number>(0);
+  const [micNotice, setMicNotice] = useState<string | null>(null);
 
   const chatEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -1029,14 +1033,24 @@ export default function App() {
     }
   };
 
+  const reportMicIssue = useCallback(
+    (msg: string) => {
+      setMicNotice(msg);
+      showToast(msg);
+    },
+    [showToast]
+  );
+
   const transcribeRecordedBlob = useCallback(
     async (recordedBlob: Blob) => {
       if (recordedBlob.size < 250) {
         setVoiceState("idle");
-        showToast("Áudio muito curtinho! Tente falar um pouco mais perto do microfone. 🎤");
+        reportMicIssue("Áudio muito curtinho! Tente falar um pouco mais perto do microfone. 🎤");
         return;
       }
 
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 20000);
       try {
         setVoiceState("transcribing");
         const audioBase64 = await blobToBase64(recordedBlob);
@@ -1046,7 +1060,8 @@ export default function App() {
           body: JSON.stringify({
             audioBase64,
             mimeType: recordedBlob.type || "audio/webm"
-          })
+          }),
+          signal: controller.signal
         });
 
         if (!res.ok) {
@@ -1058,18 +1073,21 @@ export default function App() {
         setLiveTranscript("");
 
         if (transcript) {
+          setMicNotice(null);
           void handleSendRef.current(transcript);
         } else {
-          showToast("Não entendi o que você disse. Tente falar pertinho do microfone! 🎤");
+          reportMicIssue("Não entendi o que você disse. Tente falar pertinho do microfone! 🎤");
         }
       } catch (err) {
         console.error("Erro ao transcrever voz:", err);
         setVoiceState("idle");
         setLiveTranscript("");
-        showToast("Não consegui entender o áudio agora. Tente novamente ou digite! ✏️");
+        reportMicIssue("Não consegui entender o áudio agora. Tente novamente ou digite! ✏️");
+      } finally {
+        clearTimeout(timeoutId);
       }
     },
-    [showToast]
+    [reportMicIssue]
   );
 
   const stopVoiceInput = useCallback(
@@ -1150,7 +1168,7 @@ export default function App() {
           const pendingText = liveTranscriptRef.current.trim();
           liveTranscriptRef.current = "";
           setLiveTranscript("");
-          setVoiceState((prev) => (prev === "listening" ? "idle" : prev));
+          setVoiceState((prev) => (prev === "listening" || prev === "requesting" ? "idle" : prev));
           if (pendingText) {
             void handleSendRef.current(pendingText);
           }
@@ -1226,52 +1244,85 @@ export default function App() {
         console.error("Falha na captura PCM WAV:", err);
         cleanupMicResources();
         setVoiceState("idle");
-        showToast("Não foi possível capturar áudio neste aparelho. Tente digitar! ✏️");
+        reportMicIssue("Não foi possível capturar áudio neste aparelho. Tente digitar! ✏️");
         return false;
       }
     },
-    [cleanupMicResources, showToast, stopVoiceInput]
+    [cleanupMicResources, reportMicIssue, stopVoiceInput]
   );
 
   const startMediaRecorderVoice = useCallback(async () => {
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-      showToast("Este navegador ou aplicativo não liberou acesso ao microfone (verifique HTTPS/permissões). 🎤");
+      reportMicIssue(
+        "Este WebView ou iframe não disponibilizou o microfone (verifique HTTPS e permissão de Microfone). 🎤"
+      );
       setVoiceState("idle");
       return;
     }
 
-    try {
-      micCancelledRef.current = false;
-      switchedToPcmRef.current = false;
+    micCancelledRef.current = false;
+    switchedToPcmRef.current = false;
+    setMicNotice(null);
+    setVoiceState("requesting");
 
-      // Em alguns WebViews Android, pausar o contexto de reprodução antes de abrir o microfone evita mudez no HAL de áudio
-      if (playbackAudioCtxRef.current && playbackAudioCtxRef.current.state === "running") {
-        await playbackAudioCtxRef.current.suspend().catch(() => {});
+    const embeddedEnv = isEmbeddedWebViewOrIframe();
+    const requestMicWithTimeout = (constraints: MediaStreamConstraints) =>
+      new Promise<MediaStream>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const timeoutErr = new Error("Tempo esgotado aguardando permissão do microfone");
+          timeoutErr.name = "MicPermissionTimeoutError";
+          reject(timeoutErr);
+        }, 8000);
+
+        navigator.mediaDevices
+          .getUserMedia(constraints)
+          .then((s) => {
+            clearTimeout(timer);
+            resolve(s);
+          })
+          .catch((e) => {
+            clearTimeout(timer);
+            reject(e);
+          });
+      });
+
+    try {
+      // IMPORTANTE: Chama getUserMedia sincronamente (zero await antes!) para preservar o gesto do usuário no WebView/iframe
+      let stream: MediaStream;
+      if (embeddedEnv) {
+        stream = await requestMicWithTimeout({ audio: true });
+      } else {
+        try {
+          stream = await requestMicWithTimeout({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true
+            }
+          });
+        } catch (constraintErr) {
+          const errName = (constraintErr as { name?: string })?.name || "";
+          if (
+            errName === "NotAllowedError" ||
+            errName === "PermissionDeniedError" ||
+            errName === "MicPermissionTimeoutError"
+          ) {
+            throw constraintErr;
+          }
+          stream = await requestMicWithTimeout({ audio: true });
+        }
       }
 
-      let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true
-          }
-        });
-      } catch (constraintErr) {
-        const errName = (constraintErr as { name?: string })?.name || "";
-        if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
-          throw constraintErr;
-        }
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (micCancelledRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        setVoiceState("idle");
+        return;
       }
 
       stream.getAudioTracks().forEach((track) => {
         track.enabled = true;
       });
       mediaStreamRef.current = stream;
-
-      const embeddedEnv = isEmbeddedWebViewOrIframe();
 
       // Se MediaRecorder não existir (alguns WebViews antigos), usa captura PCM WAV direta
       if (typeof MediaRecorder === "undefined") {
@@ -1425,175 +1476,219 @@ export default function App() {
       cleanupMicResources();
       setVoiceState("idle");
       const errName = (err as { name?: string })?.name || "";
-      if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
-        showToast(
-          "O aplicativo/WebView bloqueou o microfone. Ative a permissão de Microfone nas opções do WebIntoApp e do celular! 🎤"
+      if (errName === "MicPermissionTimeoutError") {
+        reportMicIssue(
+          "O aplicativo não respondeu ao pedido do microfone. Verifique a permissão de Microfone nas opções do WebIntoApp! 🎤"
         );
+      } else if (errName === "NotAllowedError" || errName === "PermissionDeniedError" || errName === "SecurityError") {
+        if (isInIframe() && !isNativeWebView()) {
+          reportMicIssue(
+            "O microfone foi bloqueado pelo iframe. Para funcionar aqui, o site pai precisa incluir allow='microphone' no iframe! 🎤"
+          );
+        } else {
+          reportMicIssue(
+            "O WebView bloqueou o microfone. Ative a permissão de Microfone/Áudio no WebIntoApp e nas permissões do app no celular! 🎤"
+          );
+        }
       } else if (errName === "NotFoundError" || errName === "DevicesNotFoundError") {
-        showToast("Nenhum microfone foi encontrado neste aparelho. 🎤");
+        reportMicIssue("Nenhum microfone foi encontrado neste aparelho. 🎤");
       } else if (errName === "NotReadableError" || errName === "TrackStartError") {
-        showToast("O microfone está ocupado por outro app. Feche-o e tente de novo! 🎤");
+        reportMicIssue("O microfone está ocupado por outro app. Feche-o e tente de novo! 🎤");
       } else {
-        showToast("Preciso da sua permissão no microfone para te ouvir! 🎤");
+        reportMicIssue("Preciso da sua permissão no microfone para te ouvir! 🎤");
       }
     }
-  }, [cleanupMicResources, showToast, startWavPcmCapture, transcribeRecordedBlob]);
+  }, [cleanupMicResources, reportMicIssue, startWavPcmCapture, transcribeRecordedBlob]);
+
+  const startBrowserSpeechRecognition = useCallback(
+    (SpeechRec: new () => SpeechRecognitionLike) => {
+      try {
+        const recognition = new SpeechRec();
+        recognition.lang = "pt-BR";
+        recognition.continuous = false;
+        recognition.interimResults = true;
+        recognition.maxAlternatives = 1;
+
+        const startedAt = Date.now();
+        let finalTranscript = "";
+        let latestInterim = "";
+        let switchedToFallback = false;
+        let didStart = false;
+
+        recognitionRef.current = recognition;
+        liveTranscriptRef.current = "";
+        setMicNotice(null);
+        setVoiceState("listening");
+        setLiveTranscript("");
+
+        recognitionWatchdogRef.current = setTimeout(() => {
+          recognitionWatchdogRef.current = null;
+          if (!didStart && !micCancelledRef.current && recognitionRef.current === recognition) {
+            switchedToFallback = true;
+            try {
+              recognition.abort();
+            } catch {
+              // ignore
+            }
+            recognitionRef.current = null;
+            if (canUseServerVoiceTranscription()) {
+              void startMediaRecorderVoice();
+            } else {
+              setVoiceState("idle");
+              reportMicIssue("O reconhecimento de voz não respondeu neste ambiente. Tente digitar! ✏️");
+            }
+          }
+        }, 1500);
+
+        recognition.onstart = () => {
+          didStart = true;
+          if (recognitionWatchdogRef.current) {
+            clearTimeout(recognitionWatchdogRef.current);
+            recognitionWatchdogRef.current = null;
+          }
+        };
+
+        recognition.onresult = (event) => {
+          didStart = true;
+          let interim = "";
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const piece = event.results[i][0]?.transcript || "";
+            if (event.results[i].isFinal) {
+              finalTranscript += piece + " ";
+            } else {
+              interim += piece;
+            }
+          }
+          latestInterim = interim;
+          const combined = (finalTranscript + interim).trim();
+          liveTranscriptRef.current = combined;
+          setLiveTranscript(combined);
+        };
+
+        recognition.onerror = (event) => {
+          if (recognitionWatchdogRef.current) {
+            clearTimeout(recognitionWatchdogRef.current);
+            recognitionWatchdogRef.current = null;
+          }
+          const errCode = event.error;
+          if (errCode === "aborted" && micCancelledRef.current) return;
+
+          if (
+            canUseServerVoiceTranscription() &&
+            (errCode === "network" ||
+              errCode === "service-not-allowed" ||
+              errCode === "language-not-supported" ||
+              errCode === "audio-capture" ||
+              errCode === "aborted")
+          ) {
+            switchedToFallback = true;
+            recognitionRef.current = null;
+            void startMediaRecorderVoice();
+            return;
+          }
+
+          if (errCode === "not-allowed") {
+            reportMicIssue("Permita o acesso ao microfone para falar com o Candinho! 🎤");
+          } else if (errCode === "no-speech") {
+            reportMicIssue("Não ouvi nenhuma palavrinha. Toque no microfone e tente de novo! 🎤");
+          } else {
+            reportMicIssue("Não foi possível usar o microfone agora. Tente novamente! 🎤");
+          }
+        };
+
+        recognition.onend = () => {
+          if (recognitionWatchdogRef.current) {
+            clearTimeout(recognitionWatchdogRef.current);
+            recognitionWatchdogRef.current = null;
+          }
+          if (stopSafetyTimerRef.current) {
+            clearTimeout(stopSafetyTimerRef.current);
+            stopSafetyTimerRef.current = null;
+          }
+          if (switchedToFallback) return;
+          recognitionRef.current = null;
+
+          const textToSend = (finalTranscript || latestInterim || liveTranscriptRef.current).trim();
+          liveTranscriptRef.current = "";
+          setLiveTranscript("");
+
+          if (
+            !micCancelledRef.current &&
+            !textToSend &&
+            Date.now() - startedAt < 1200 &&
+            canUseServerVoiceTranscription() &&
+            typeof navigator !== "undefined" &&
+            Boolean(navigator.mediaDevices?.getUserMedia)
+          ) {
+            void startMediaRecorderVoice();
+            return;
+          }
+
+          setVoiceState("idle");
+
+          if (!micCancelledRef.current && textToSend) {
+            void handleSendRef.current(textToSend);
+          }
+        };
+
+        recognition.start();
+      } catch (err) {
+        console.warn("SpeechRecognition falhou ao iniciar, usando gravador:", err);
+        if (recognitionWatchdogRef.current) {
+          clearTimeout(recognitionWatchdogRef.current);
+          recognitionWatchdogRef.current = null;
+        }
+        recognitionRef.current = null;
+        if (canUseServerVoiceTranscription()) {
+          void startMediaRecorderVoice();
+        } else {
+          setVoiceState("idle");
+          reportMicIssue("Não foi possível ativar o microfone neste navegador. 🎤");
+        }
+      }
+    },
+    [reportMicIssue, startMediaRecorderVoice]
+  );
 
   const handleToggleMic = () => {
-    unlockAudioOnGesture();
     if (isProcessing || voiceState === "transcribing") return;
 
-    if (voiceState === "listening") {
-      stopVoiceInput(false);
+    if (voiceState === "listening" || voiceState === "requesting") {
+      unlockAudioOnGesture();
+      stopVoiceInput(voiceState === "requesting");
       return;
     }
 
     stopSpeaking();
     micCancelledRef.current = false;
-
-    // Dentro do WebIntoApp (WebView) ou iframe, a Web Speech API costuma conceder permissão mas não captar voz;
-    // vai direto para gravação direta (MediaRecorder / WAV) + transcrição no servidor.
-    if (isEmbeddedWebViewOrIframe()) {
-      void startMediaRecorderVoice();
-      return;
-    }
+    setMicNotice(null);
 
     const SpeechRec = getSpeechRecognitionConstructor();
-    if (!SpeechRec) {
-      void startMediaRecorderVoice();
+    const hasServerTranscribe = canUseServerVoiceTranscription();
+    const hasGetUserMedia =
+      typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia);
+
+    // Em WebView nativo (WebIntoApp) ou iframe com servidor ativo, inicia getUserMedia diretamente no gesto do clique
+    if (isNativeWebView() || (isInIframe() && hasServerTranscribe)) {
+      if (hasGetUserMedia && hasServerTranscribe) {
+        void startMediaRecorderVoice();
+      } else if (SpeechRec) {
+        startBrowserSpeechRecognition(SpeechRec);
+      } else {
+        void startMediaRecorderVoice();
+      }
       return;
     }
 
-    try {
-      const recognition = new SpeechRec();
-      recognition.lang = "pt-BR";
-      recognition.continuous = false;
-      recognition.interimResults = true;
-      recognition.maxAlternatives = 1;
+    if (SpeechRec) {
+      startBrowserSpeechRecognition(SpeechRec);
+      return;
+    }
 
-      const startedAt = Date.now();
-      let finalTranscript = "";
-      let latestInterim = "";
-      let switchedToFallback = false;
-      let didStart = false;
-
-      recognitionRef.current = recognition;
-      liveTranscriptRef.current = "";
-      setVoiceState("listening");
-      setLiveTranscript("");
-
-      recognitionWatchdogRef.current = setTimeout(() => {
-        recognitionWatchdogRef.current = null;
-        if (!didStart && !micCancelledRef.current && recognitionRef.current === recognition) {
-          switchedToFallback = true;
-          try {
-            recognition.abort();
-          } catch {
-            // ignore
-          }
-          recognitionRef.current = null;
-          void startMediaRecorderVoice();
-        }
-      }, 1500);
-
-      recognition.onstart = () => {
-        didStart = true;
-        if (recognitionWatchdogRef.current) {
-          clearTimeout(recognitionWatchdogRef.current);
-          recognitionWatchdogRef.current = null;
-        }
-      };
-
-      recognition.onresult = (event) => {
-        didStart = true;
-        let interim = "";
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const piece = event.results[i][0]?.transcript || "";
-          if (event.results[i].isFinal) {
-            finalTranscript += piece + " ";
-          } else {
-            interim += piece;
-          }
-        }
-        latestInterim = interim;
-        const combined = (finalTranscript + interim).trim();
-        liveTranscriptRef.current = combined;
-        setLiveTranscript(combined);
-      };
-
-      recognition.onerror = (event) => {
-        if (recognitionWatchdogRef.current) {
-          clearTimeout(recognitionWatchdogRef.current);
-          recognitionWatchdogRef.current = null;
-        }
-        const errCode = event.error;
-        if (errCode === "aborted" && micCancelledRef.current) return;
-
-        if (
-          errCode === "network" ||
-          errCode === "service-not-allowed" ||
-          errCode === "language-not-supported" ||
-          errCode === "audio-capture" ||
-          errCode === "aborted"
-        ) {
-          switchedToFallback = true;
-          recognitionRef.current = null;
-          void startMediaRecorderVoice();
-          return;
-        }
-
-        if (errCode === "not-allowed") {
-          showToast("Permita o acesso ao microfone para falar com o Candinho! 🎤");
-        } else if (errCode === "no-speech") {
-          showToast("Não ouvi nenhuma palavrinha. Toque no microfone e tente de novo! 🎤");
-        } else {
-          showToast("Não foi possível usar o microfone agora. Tente novamente! 🎤");
-        }
-      };
-
-      recognition.onend = () => {
-        if (recognitionWatchdogRef.current) {
-          clearTimeout(recognitionWatchdogRef.current);
-          recognitionWatchdogRef.current = null;
-        }
-        if (stopSafetyTimerRef.current) {
-          clearTimeout(stopSafetyTimerRef.current);
-          stopSafetyTimerRef.current = null;
-        }
-        if (switchedToFallback) return;
-        recognitionRef.current = null;
-
-        const textToSend = (finalTranscript || latestInterim || liveTranscriptRef.current).trim();
-        liveTranscriptRef.current = "";
-        setLiveTranscript("");
-
-        if (
-          !micCancelledRef.current &&
-          !textToSend &&
-          Date.now() - startedAt < 1200 &&
-          typeof navigator !== "undefined" &&
-          Boolean(navigator.mediaDevices?.getUserMedia)
-        ) {
-          void startMediaRecorderVoice();
-          return;
-        }
-
-        setVoiceState("idle");
-
-        if (!micCancelledRef.current && textToSend) {
-          void handleSendRef.current(textToSend);
-        }
-      };
-
-      recognition.start();
-    } catch (err) {
-      console.warn("SpeechRecognition falhou ao iniciar, usando gravador:", err);
-      if (recognitionWatchdogRef.current) {
-        clearTimeout(recognitionWatchdogRef.current);
-        recognitionWatchdogRef.current = null;
-      }
-      recognitionRef.current = null;
+    if (hasServerTranscribe) {
       void startMediaRecorderVoice();
+    } else {
+      reportMicIssue("Este navegador não suporta reconhecimento de voz aqui. Tente pelo Chrome ou digite! ✏️");
     }
   };
 
@@ -1872,18 +1967,38 @@ export default function App() {
           </div>
         )}
 
+        {/* Inline Microphone Error / Permission Notice (always visible even inside iframes/WebViews) */}
+        {micNotice && voiceState === "idle" && (
+          <div className="mb-3 px-3.5 py-2.5 rounded-2xl bg-amber-500/15 border border-amber-400/50 flex items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 min-w-0 flex-1 text-xs sm:text-sm text-amber-100 font-medium">
+              <Mic size={15} className="text-amber-300 shrink-0" />
+              <span className="leading-snug">{micNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMicNotice(null)}
+              aria-label="Fechar aviso do microfone"
+              className="p-1 rounded-lg text-amber-200 hover:bg-amber-500/20 cursor-pointer shrink-0"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+
         {/* Live Microphone Status Bar */}
         {voiceState !== "idle" && (
           <div className="mb-3 px-3.5 py-2.5 rounded-2xl bg-[#e94560]/15 border border-[#e94560]/60 flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex items-center gap-2.5 min-w-0 flex-1">
-              {voiceState === "transcribing" ? (
+              {voiceState === "transcribing" || voiceState === "requesting" ? (
                 <Loader2 size={16} className="text-[#ffd700] animate-spin shrink-0" />
               ) : (
                 <Mic size={16} className="text-[#e94560] shrink-0" />
               )}
               <div className="min-w-0 flex-1">
                 <p className="text-xs sm:text-sm text-white font-semibold truncate">
-                  {voiceState === "transcribing"
+                  {voiceState === "requesting"
+                    ? "Abrindo microfone..."
+                    : voiceState === "transcribing"
                     ? "Entendendo sua voz..."
                     : liveTranscript
                     ? `“${liveTranscript}”`
@@ -1899,7 +2014,7 @@ export default function App() {
                 )}
               </div>
             </div>
-            {voiceState === "listening" && (
+            {(voiceState === "listening" || voiceState === "requesting") && (
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
@@ -1909,14 +2024,19 @@ export default function App() {
                   <X size={13} />
                   <span>Cancelar</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => stopVoiceInput(false)}
-                  className="min-h-[34px] px-3 py-1 rounded-xl bg-[#e94560] hover:bg-[#d6344d] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                >
-                  <Square size={11} fill="currentColor" />
-                  <span>Enviar voz</span>
-                </button>
+                {voiceState === "listening" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      unlockAudioOnGesture();
+                      stopVoiceInput(false);
+                    }}
+                    className="min-h-[34px] px-3 py-1 rounded-xl bg-[#e94560] hover:bg-[#d6344d] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <Square size={11} fill="currentColor" />
+                    <span>Enviar voz</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1930,16 +2050,22 @@ export default function App() {
             disabled={isProcessing || voiceState === "transcribing"}
             aria-label={voiceState === "listening" ? "Parar gravação do microfone" : "Conversar usando o microfone"}
             aria-pressed={voiceState === "listening"}
-            title={voiceState === "listening" ? "Parar e enviar fala" : "Falar com o Candinho pelo microfone"}
+            title={
+              voiceState === "listening"
+                ? "Parar e enviar fala"
+                : voiceState === "requesting"
+                ? "Cancelar abertura do microfone"
+                : "Falar com o Candinho pelo microfone"
+            }
             className={`min-w-[44px] min-h-[44px] sm:min-w-[50px] sm:min-h-[50px] rounded-full flex items-center justify-center transition-all cursor-pointer shrink-0 border-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ffd700] disabled:opacity-50 ${
               voiceState === "listening"
                 ? "bg-[#e94560] text-white border-white/60 shadow-[0_0_16px_rgba(233,69,96,0.6)]"
-                : voiceState === "transcribing"
+                : voiceState === "transcribing" || voiceState === "requesting"
                 ? "bg-slate-800 text-[#ffd700] border-[#ffd700]/50"
                 : "bg-slate-800/90 hover:bg-[#ffd700] text-[#ffd700] hover:text-slate-900 border-[#ffd700]/50"
             }`}
           >
-            {voiceState === "transcribing" ? (
+            {voiceState === "transcribing" || voiceState === "requesting" ? (
               <Loader2 size={20} className="animate-spin" />
             ) : voiceState === "listening" ? (
               <Square size={17} fill="currentColor" />
@@ -1957,6 +2083,8 @@ export default function App() {
             placeholder={
               voiceState === "listening"
                 ? "Ouvindo você falar..."
+                : voiceState === "requesting"
+                ? "Abrindo microfone..."
                 : "Pergunte ou toque no microfone..."
             }
             disabled={isProcessing || voiceState !== "idle"}

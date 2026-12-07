@@ -132,18 +132,22 @@ export function blobToBase64(blob: Blob): Promise<string> {
 }
 
 /**
- * Detecta se o site está rodando dentro de um WebView (ex.: WebIntoApp, APK wrapper)
- * ou dentro de um iframe, onde a Web Speech API (SpeechRecognition) costuma falhar
- * silenciosamente mesmo após a permissão do microfone ser concedida.
+ * Detecta se a página está incorporada dentro de um iframe.
  */
-export function isEmbeddedWebViewOrIframe(): boolean {
-  if (typeof window === "undefined" || typeof navigator === "undefined") return false;
-
+export function isInIframe(): boolean {
+  if (typeof window === "undefined") return false;
   try {
-    if (window.self !== window.top) return true;
+    return window.self !== window.top;
   } catch {
     return true;
   }
+}
+
+/**
+ * Detecta se o site está rodando dentro de um WebView nativo (ex.: WebIntoApp, APK wrapper).
+ */
+export function isNativeWebView(): boolean {
+  if (typeof window === "undefined" || typeof navigator === "undefined") return false;
 
   const ua = navigator.userAgent || "";
   const isAndroidWebView =
@@ -163,6 +167,24 @@ export function isEmbeddedWebViewOrIframe(): boolean {
   );
 
   return isAndroidWebView || isIosWebView || hasNativeBridge;
+}
+
+/**
+ * Indica se há backend disponível (/api/voice/transcribe) neste host.
+ * No GitHub Pages estático não há servidor de transcrição.
+ */
+export function canUseServerVoiceTranscription(): boolean {
+  if (typeof window === "undefined") return false;
+  return !window.location.hostname.includes("github.io");
+}
+
+/**
+ * Detecta se o site está rodando dentro de um WebView (ex.: WebIntoApp, APK wrapper)
+ * ou dentro de um iframe, onde a Web Speech API (SpeechRecognition) costuma falhar
+ * silenciosamente mesmo após a permissão do microfone ser concedida.
+ */
+export function isEmbeddedWebViewOrIframe(): boolean {
+  return isNativeWebView() || isInIframe();
 }
 
 /**
