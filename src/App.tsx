@@ -1665,29 +1665,15 @@ export default function App() {
     micCancelledRef.current = false;
     setMicNotice(null);
 
+    // Usa SpeechRecognition primeiro sempre que estiver disponível (inclusive em iframe ou WebView),
+    // para enviar automaticamente ao terminar de falar; gravador fica como plano B.
     const SpeechRec = getSpeechRecognitionConstructor();
-    const hasServerTranscribe = canUseServerVoiceTranscription();
-    const hasGetUserMedia =
-      typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia);
-
-    // Em WebView nativo (WebIntoApp) ou iframe com servidor ativo, inicia getUserMedia diretamente no gesto do clique
-    if (isNativeWebView() || (isInIframe() && hasServerTranscribe)) {
-      if (hasGetUserMedia && hasServerTranscribe) {
-        void startMediaRecorderVoice();
-      } else if (SpeechRec) {
-        startBrowserSpeechRecognition(SpeechRec);
-      } else {
-        void startMediaRecorderVoice();
-      }
-      return;
-    }
-
     if (SpeechRec) {
       startBrowserSpeechRecognition(SpeechRec);
       return;
     }
 
-    if (hasServerTranscribe) {
+    if (canUseServerVoiceTranscription()) {
       void startMediaRecorderVoice();
     } else {
       reportMicIssue("Este navegador não suporta reconhecimento de voz aqui. Tente pelo Chrome ou digite! ✏️");
